@@ -1,4 +1,5 @@
-import { benchmarkAppliesToMachine, isOperatingSystemBenchmark } from '../services/stigAssessmentService';
+import { DataSource } from 'typeorm';
+import { assessApplicableStigs, AssessmentBusyError, benchmarkAppliesToMachine, getBenchmarkAssessmentSupport, isOperatingSystemBenchmark } from '../services/stigAssessmentService';
 import {
   buildAuditScript,
   isPowerStigVersionSupported,
@@ -45,6 +46,49 @@ describe('STIG applicability', () => {
     expect(benchmarkAppliesToMachine(machine('Windows Server 2022 Datacenter'), apache)).toBe(false);
     expect(benchmarkAppliesToMachine(machine('Windows Server 2022 Datacenter'), dns)).toBe(false);
   });
+
+  it('distinguishes executable release support from OS applicability', () => {
+    const windows = benchmark('Windows_Server_2022_STIG', 'Microsoft Windows Server 2022 STIG');
+    expect(getBenchmarkAssessmentSupport(windows, 'V2R8')).toEqual({ supported: true, reason: null });
+    expect(getBenchmarkAssessmentSupport(windows, 'V2R11')).toMatchObject({ supported: false, reason: expect.stringContaining('V2R11') });
+    expect(getBenchmarkAssessmentSupport(benchmark('Ubuntu_22_STIG', 'Ubuntu 22 STIG'), 'V2R10'))
+      .toMatchObject({ supported: false, reason: expect.stringContaining('executable SCAP') });
+  });
+});
+
+describe('shared remote assessment lock', () => {
+  function fixture() {
+    const ds = new DataSource({ type: 'postgres' });
+    const runner = ds.createQueryRunner();
+    jest.spyOn(runner, 'connect').mockResolvedValue(undefined);
+    jest.spyOn(runner, 'query').mockResolvedValue([{ acquired: true }]);
+    jest.spyOn(runner, 'release').mockResolvedValue(undefined);
+    jest.spyOn(ds, 'createQueryRunner').mockReturnValue(runner);
+    return { ds, runner };
+  }
+
+  it('holds and releases the same lock used by queued and comprehensive assessments', async () => {
+    const { ds, runner } = fixture();
+    expect(await assessApplicableStigs(ds, [])).toEqual({ attempted: 0, completed: 0, failed: 0, skipped: 0 });
+    expect(runner.query).toHaveBeenNthCalledWith(1, 'SELECT pg_try_advisory_lock($1) AS acquired', [739_842_333]);
+    expect(runner.query).toHaveBeenLastCalledWith('SELECT pg_advisory_unlock($1)', [739_842_333]);
+    expect(runner.release).toHaveBeenCalled();
+  });
+
+  it('surfaces contention instead of returning a successful empty assessment', async () => {
+    const { ds, runner } = fixture();
+    jest.mocked(runner.query).mockResolvedValue([{ acquired: false }]);
+    await expect(assessApplicableStigs(ds, [])).rejects.toBeInstanceOf(AssessmentBusyError);
+    expect(runner.release).toHaveBeenCalled();
+    expect(runner.query).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases its connection if lock acquisition fails', async () => {
+    const { ds, runner } = fixture();
+    jest.mocked(runner.query).mockRejectedValue(new Error('Database unavailable'));
+    await expect(assessApplicableStigs(ds, [])).rejects.toThrow('Database unavailable');
+    expect(runner.release).toHaveBeenCalled();
+  });
 });
 
 describe('PowerSTIG audit script', () => {
@@ -88,10 +132,13 @@ describe('PowerSTIG audit script', () => {
 
     expect(script).toContain('configuration StigTrackerAudit');
     expect(script).toContain('Import-Module PowerSTIG -RequiredVersion 4.30.0');
+    expect(script).toContain("$_.Version -eq '4.30.0'");
     expect(script).toContain("Import-DscResource -ModuleName @{ModuleName='PowerSTIG'; RequiredVersion='4.30.0'}");
     expect(script).toContain('Invoke-Expression $configurationSource');
-    expect(script).toContain('$audit = Get-DscConfigurationStatus -All');
-    expect(script).toContain('Sort-Object StartDate -Descending');
+    expect(script).toContain("$audit = Test-DscConfiguration -ReferenceConfiguration (Join-Path $auditPath 'localhost.mof') -Detailed");
+    expect(script).toContain('DSC did not return a detailed result for the current reference audit');
+    expect(script).not.toContain('Get-DscConfigurationStatus');
+    expect(script).not.toContain('Start-DscConfiguration');
     expect(script).toContain("OsVersion = '2022'");
     expect(script).toContain("OsRole = 'MS'");
     expect(script).toContain("StigVersion = '2.8'");

@@ -18,6 +18,9 @@ import { StigBenchmarkEntity } from '../models/StigBenchmark';
 import { StigVersionEntity } from '../models/StigVersion';
 import { ControlEntity } from '../models/Control';
 import { MachineEntity } from '../models/Machine';
+import { AuditLogEntity } from '../models/AuditLog';
+import { StigAssessmentJobEntity } from '../models/StigAssessmentJob';
+import { StigReleaseCandidateEntity } from '../models/StigReleaseCandidate';
 import { requirePermission } from '../middleware/authz';
 import { recordAudit } from '../auth';
 import { createError } from '../middleware/errorHandler';
@@ -29,10 +32,10 @@ import {
   ImportResult,
 } from '../stigs/stigImporter';
 import { fetchStigCatalog } from '../stigs/stigCatalog';
-import { checkForUpdates } from '../stigs/stigUpdateScheduler';
+import { checkForUpdates, getStigUpdateConfiguration } from '../stigs/stigUpdateScheduler';
 import {
   assessApplicableStigs,
-  isOperatingSystemBenchmark,
+  getBenchmarkAssessmentSupport,
   resolveApplicableStigs,
 } from '../services/stigAssessmentService';
 import {
@@ -42,7 +45,7 @@ import {
 
 const router = Router();
 
-// ── In-memory update check state (cleared/set by scheduler) ──────────────────
+// ── Manual update request state; scheduled health is recorded in audit_logs ──
 export interface UpdateCheckStatus {
   running: boolean;
   lastRun?: Date;
@@ -137,7 +140,8 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
       return res.json({
         data: MOCK_BENCHMARKS.map((benchmark) => ({
           ...benchmark,
-          automaticAssessmentSupported: isOperatingSystemBenchmark(benchmark),
+          automaticAssessmentSupported: getBenchmarkAssessmentSupport(benchmark, benchmark.latestInstalledVersion).supported,
+          assessmentUnsupportedReason: getBenchmarkAssessmentSupport(benchmark, benchmark.latestInstalledVersion).reason,
         })),
         total: MOCK_BENCHMARKS.length,
       });
@@ -151,7 +155,8 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
 
     const data = benchmarks.map((b) => ({
       ...b,
-      automaticAssessmentSupported: isOperatingSystemBenchmark(b),
+      automaticAssessmentSupported: getBenchmarkAssessmentSupport(b, b.latestInstalledVersion).supported,
+      assessmentUnsupportedReason: getBenchmarkAssessmentSupport(b, b.latestInstalledVersion).reason,
       updateAvailable:
         b.latestAvailableVersion !== null &&
         b.latestAvailableVersion !== b.latestInstalledVersion,
@@ -179,6 +184,74 @@ router.get('/release-candidates', requirePermission('dashboard:read'), async (_r
     if (process.env.MOCK_MODE === 'true') return res.json({ data: [], total: 0 });
     const candidates = await listReleaseCandidates(AppDataSource);
     return res.json({ data: candidates, total: candidates.length });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.get('/update-health', requirePermission('dashboard:read'), async (_req, res, next) => {
+  try {
+    const configuration = getStigUpdateConfiguration();
+    if (process.env.MOCK_MODE === 'true') {
+      return res.json({ ...configuration, lastCheck: null, releases: {}, assessments: {}, mock: true });
+    }
+    const counts = async (entity: typeof StigAssessmentJobEntity | typeof StigReleaseCandidateEntity) => {
+      const rows = await AppDataSource.getRepository(entity).createQueryBuilder('item')
+        .select('item.status', 'status').addSelect('COUNT(*)', 'count')
+        .groupBy('item.status').getRawMany<{ status: string; count: string }>();
+      return Object.fromEntries(rows.map((row) => [row.status, Number(row.count)]));
+    };
+    const [lastCheck, releases, assessments] = await Promise.all([
+      AppDataSource.getRepository(AuditLogEntity).findOne({
+        where: { action: 'stig.update.checked' }, order: { timestamp: 'DESC' },
+      }),
+      counts(StigReleaseCandidateEntity),
+      counts(StigAssessmentJobEntity),
+    ]);
+    return res.json({
+      ...configuration,
+      lastCheck: lastCheck ? { timestamp: lastCheck.timestamp, result: lastCheck.result, details: lastCheck.details } : null,
+      releases,
+      assessments,
+      mock: false,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.get('/assessment-jobs', requirePermission('dashboard:read'), async (req, res, next) => {
+  try {
+    const status = z.enum(['pending', 'running', 'blocked', 'failed']).optional().safeParse(req.query.status);
+    if (!status.success) return res.status(400).json({ error: 'Invalid reassessment status filter' });
+    const page = parsePage(req.query.page);
+    const pageSize = parsePageSize(req.query.pageSize, 25);
+    if (process.env.MOCK_MODE === 'true') return res.json({ data: [], total: 0, page, pageSize });
+    const [jobs, total] = await AppDataSource.getRepository(StigAssessmentJobEntity).findAndCount({
+      where: { status: status.data || In(['pending', 'running', 'blocked', 'failed']) },
+      relations: ['machine', 'version', 'version.benchmark'],
+      order: { nextAttemptAt: 'ASC', createdAt: 'ASC' },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    });
+    return res.json({
+      data: jobs.map((job) => ({
+        id: job.id,
+        machineId: job.machineId,
+        machineName: job.machine.name,
+        benchmarkId: job.version.benchmark.benchmarkId,
+        title: job.version.benchmark.title,
+        version: job.version.version,
+        status: job.status,
+        attempts: job.attempts,
+        nextAttemptAt: job.nextAttemptAt,
+        startedAt: job.startedAt,
+        errorMessage: job.errorMessage,
+      })),
+      total,
+      page,
+      pageSize,
+    });
   } catch (err) {
     return next(err);
   }
@@ -238,7 +311,8 @@ router.get('/:benchmarkId', requirePermission('dashboard:read'), async (req, res
       if (!bm) return next(createError('Benchmark not found', 404, 'NOT_FOUND'));
       return res.json({
         ...bm,
-        automaticAssessmentSupported: isOperatingSystemBenchmark(bm),
+        automaticAssessmentSupported: getBenchmarkAssessmentSupport(bm, bm.latestInstalledVersion).supported,
+        assessmentUnsupportedReason: getBenchmarkAssessmentSupport(bm, bm.latestInstalledVersion).reason,
       });
     }
 
@@ -256,7 +330,8 @@ router.get('/:benchmarkId', requirePermission('dashboard:read'), async (req, res
     return res.json({
       ...benchmark,
       versions,
-      automaticAssessmentSupported: isOperatingSystemBenchmark(benchmark),
+      automaticAssessmentSupported: getBenchmarkAssessmentSupport(benchmark, benchmark.latestInstalledVersion).supported,
+      assessmentUnsupportedReason: getBenchmarkAssessmentSupport(benchmark, benchmark.latestInstalledVersion).reason,
     });
   } catch (err) {
     next(err);
@@ -553,6 +628,11 @@ router.post(
 
       if (!stigVersion) {
         return next(createError(`No active version found for benchmark ${benchmarkId}`, 404, 'NOT_FOUND'));
+      }
+
+      const support = getBenchmarkAssessmentSupport(benchmark, stigVersion.version);
+      if (!support.supported) {
+        return next(createError(support.reason, 409, 'SCANNER_UNSUPPORTED'));
       }
 
       // Get machines to scan (no OS filter — we dispatch per-OS below)

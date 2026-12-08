@@ -1,3 +1,5 @@
+import { formatScore } from '../utils/score';
+
 interface Props {
   score: number;
   size?: 'small' | 'medium' | 'large';
@@ -29,7 +31,7 @@ export default function ComplianceBadge({ score, size = 'medium' }: Props) {
         whiteSpace: 'nowrap',
       }}
     >
-      {score}%
+      {formatScore(score)}%
     </span>
   );
 }

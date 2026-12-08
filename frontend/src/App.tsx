@@ -11,6 +11,7 @@ import CloudExplorerPage from './pages/CloudExplorerPage';
 import InventoryPage from './pages/InventoryPage';
 import MachinePage from './pages/MachinePage';
 import PoolsPage from './pages/PoolsPage';
+import ChecklistWorkspacePage from './pages/ChecklistWorkspacePage';
 import GroupPage from './pages/GroupPage';
 import AuditPage from './pages/AuditPage';
 import StigLibraryPage from './pages/StigLibraryPage';
@@ -43,6 +44,7 @@ function SignedInApp() {
           <Route path="/inventory" element={<InventoryPage />} />
           <Route path="/machines/:id" element={<MachinePage />} />
           <Route path="/pools" element={<PoolsPage />} />
+          <Route path="/checklists" element={<ChecklistWorkspacePage />} />
           <Route path="/groups/:id" element={<GroupPage />} />
           <Route path="/audit" element={<AuditPage />} />
           <Route path="/stigs" element={<StigLibraryPage />} />

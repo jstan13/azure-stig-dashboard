@@ -41,6 +41,7 @@ interface StigBenchmarkDetail {
   latestAvailableVersion: string | null;
   lastContentUpdate: string | null;
   automaticAssessmentSupported: boolean;
+  assessmentUnsupportedReason?: string | null;
   versions: StigVersionSummary[];
 }
 
@@ -217,7 +218,7 @@ export default function StigDetailPage() {
       tooltipHostProps: {
         content: benchmark?.automaticAssessmentSupported
           ? 'Assess this operating-system STIG on matching active machines'
-          : 'Automatic assessment is currently available for operating-system STIGs only',
+          : benchmark?.assessmentUnsupportedReason || 'No compatible automatic scanner is available for this release',
       },
       onClick: () => { void handleScan(); },
     },
@@ -353,8 +354,8 @@ export default function StigDetailPage() {
 
       {!benchmark.automaticAssessmentSupported && (
         <MessageBar messageBarType={MessageBarType.info}>
-          Automatic assessment is currently available for operating-system STIGs only. This benchmark remains
-          available for control review and manual assessment evidence.
+          {benchmark.assessmentUnsupportedReason || 'No compatible automatic scanner is available for this release.'}
+          {' '}This benchmark remains available for control review and imported/manual assessment evidence.
         </MessageBar>
       )}
 

@@ -36,6 +36,7 @@ export class StigReleaseCandidateEntity {
   @Column({ type: 'text' }) downloadUrl!: string;
   @Column() filename!: string;
   @Column({ length: 64 }) sourceHash!: string;
+  @Column({ type: 'varchar', nullable: true }) validatedBenchmarkId!: string | null;
   @Column({ type: 'varchar', default: 'ready' }) status!: StigReleaseStatus;
   @Column({ default: 0 }) addedRules!: number;
   @Column({ default: 0 }) removedRules!: number;

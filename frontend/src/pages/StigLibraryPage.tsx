@@ -26,6 +26,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { api } from '../hooks/useApi';
 import { usePermissions } from '../auth/AuthzProvider';
+import StigUpdateHealth from '../components/StigUpdateHealth';
 
 interface StigBenchmark {
   benchmarkId: string | null;
@@ -77,6 +78,7 @@ interface CatalogResponse {
 
 interface ReleaseCandidate {
   id: string;
+  sourceHash: string;
   title: string;
   version: string;
   releaseDate: string | null;
@@ -132,9 +134,10 @@ export default function StigLibraryPage() {
   const [actionBusy, setActionBusy] = useState(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [releaseCandidates, setReleaseCandidates] = useState<ReleaseCandidate[]>([]);
+  const [releaseError, setReleaseError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (showLoading = true) => {
+    if (showLoading) setLoading(true);
     setError(null);
     try {
       const res = await api.get<{ data: StigBenchmark[]; total: number }>('/api/stigs');
@@ -151,8 +154,8 @@ export default function StigLibraryPage() {
     try {
       const res = await api.get<UpdateCheckStatus>('/api/stigs/update-check/status');
       setUpdateStatus(res.data);
-    } catch {
-      // non-critical
+    } catch (e) {
+      setActionMessage(`Error: Unable to read manual update status: ${e instanceof Error ? e.message : String(e)}`);
     }
   }, []);
 
@@ -160,8 +163,9 @@ export default function StigLibraryPage() {
     try {
       const res = await api.get<{ data: ReleaseCandidate[] }>('/api/stigs/release-candidates');
       setReleaseCandidates(res.data.data);
-    } catch {
-      // Benchmark listing remains usable if staged-release status is unavailable.
+      setReleaseError(null);
+    } catch (e) {
+      setReleaseError(e instanceof Error ? e.message : 'Unable to refresh staged releases');
     }
   }, []);
 
@@ -169,6 +173,11 @@ export default function StigLibraryPage() {
     load();
     pollUpdateStatus();
     loadReleaseCandidates();
+    const timer = window.setInterval(() => {
+      void load(false);
+      void loadReleaseCandidates();
+    }, 30_000);
+    return () => window.clearInterval(timer);
   }, [load, loadReleaseCandidates, pollUpdateStatus]);
 
   useEffect(() => {
@@ -395,8 +404,12 @@ export default function StigLibraryPage() {
       <Stack horizontal tokens={{ childrenGap: 16 }}>
         <SummaryCard label="Installed STIGs"   value={total}                        color="#0078d4" />
         <SummaryCard label="Updates Available" value={updatesAvailable.length}      color="#d83b01" />
-        <SummaryCard label="Auto-Update"       value={import.meta.env.MODE === 'production' ? 'Quarterly' : 'Dev'} color="#107c10" />
       </Stack>
+
+      <StigUpdateHealth details />
+      {releaseError && <MessageBar messageBarType={MessageBarType.error}>
+        Staged release status unavailable or outdated: {releaseError}
+      </MessageBar>}
 
       {updatesAvailable.length > 0 && (
         <MessageBar messageBarType={MessageBarType.warning}>
@@ -450,7 +463,9 @@ export default function StigLibraryPage() {
                   diffPreview('Severity changed', candidate.diff.severityChanged),
                 ].filter(Boolean).map((line) => <Text key={line!}>{line}</Text>)}
                 {candidate.errorMessage && <Text>{candidate.errorMessage}</Text>}
-                {canImport && (
+                {candidate.status === 'failed' && !/^[a-f0-9]{64}$/i.test(candidate.sourceHash || '') &&
+                  <Text>Use Check for updates to retry package validation before approving this release.</Text>}
+                {canImport && /^[a-f0-9]{64}$/i.test(candidate.sourceHash || '') && (
                   <PrimaryButton
                     text={candidate.status === 'failed' ? 'Retry approval and activation' : 'Approve and activate'}
                     disabled={actionBusy || candidate.status === 'importing'}

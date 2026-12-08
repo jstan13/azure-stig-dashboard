@@ -13,6 +13,7 @@ import { Between } from 'typeorm';
 import { sendServerError } from '../middleware/errorHandler';
 import { requirePermission } from '../middleware/authz';
 import { parseDays } from '../utils/paging';
+import { truncateScore } from '../services/complianceScore';
 
 const router = Router();
 const isMock = () => process.env.MOCK_MODE === 'true';
@@ -48,7 +49,9 @@ router.get('/rollup', requirePermission('dashboard:read'), async (req: Request, 
       .groupBy('h.snapshotDate')
       .orderBy('h.snapshotDate', 'ASC')
       .getRawMany();
-    return res.json(rows);
+    // AVG() over per-machine snapshots can land on 99.96; never let a display
+    // round that up to 100.
+    return res.json(rows.map((row) => ({ ...row, avgScore: truncateScore(Number(row.avgScore)) })));
   } catch (err: any) {
     return sendServerError(res, '[GET /compliance-history/rollup]', err);
   }

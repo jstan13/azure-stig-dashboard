@@ -43,4 +43,5 @@ export const RUNTIME_CONFIG = {
   API_URL:              pick('API_URL',              import.meta.env.VITE_API_URL),
   API_SCOPE:            pick('API_SCOPE',            import.meta.env.VITE_API_SCOPE),
   MOCK_MODE:            pick('MOCK_MODE',            import.meta.env.VITE_MOCK_MODE) === 'true',
+  CKLB_WORKSPACE_ENABLED: pick('CKLB_WORKSPACE_ENABLED', import.meta.env.VITE_CKLB_WORKSPACE_ENABLED) === 'true',
 };

@@ -42,6 +42,7 @@ import vulnerabilitiesRouter from './routes/vulnerabilities';
 import meRouter from './routes/me';
 import collectionsRouter from './routes/collections';
 import poolsRouter from './routes/pools';
+import checklistsRouter from './routes/checklists';
 import updatesRouter from './routes/updates';
 import powerScheduleRouter from './routes/powerSchedule';
 import { gpoRouter, gpoAgentRouter } from './routes/gpo';
@@ -111,11 +112,17 @@ if (process.env.NODE_ENV === 'production' && !frontendUrl.startsWith('https://')
 app.use(cors({
   origin: frontendUrl,
   credentials: true,
+  exposedHeaders: ['Content-Disposition'],
 }));
 app.use(compression());
 // GPO agents upload full Get-GPOReport XML; parse those before the 1 MB default.
 app.use('/api/gpo/agent', json({ limit: '10mb' }));
-app.use(json({ limit: '1mb' }));
+const defaultJsonParser = json({ limit: '1mb' });
+app.use((req, res, next) => {
+  // Large CKLB imports are parsed by their router only after authentication.
+  if (req.path === '/api/checklists' || req.path.startsWith('/api/checklists/')) return next();
+  defaultJsonParser(req, res, next);
+});
 app.use(morgan('combined', { stream: { write: (msg) => logger.http(msg.trim()) } }));
 
 // Rate limiting — global low-rate limiter applied to ALL routes (Audit #17),
@@ -173,6 +180,7 @@ const auditor = new Auditor(
   },
 );
 app.use('/api', auditMiddleware({ auditor }));
+app.use('/api/checklists', checklistsRouter);
 
 // Swagger / OpenAPI — mounted after auth so it requires a valid token
 try {

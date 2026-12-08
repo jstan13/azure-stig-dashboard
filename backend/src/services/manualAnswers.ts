@@ -6,252 +6,182 @@ import { AssetPoolEntity } from '../models/AssetPool';
 import { AssetPoolMemberEntity } from '../models/AssetPoolMember';
 import { ManualAnswerEntity } from '../models/ManualAnswer';
 import { platformOf } from '../utils/platform';
-
-/**
- * manualAnswers — shared (pool / platform-scoped) manual STIG answers.
- *
- * Design: `manual_answers` is the source of truth for answers authored once at
- * a broad scope. Whenever an answer is written (or a machine is (re)scanned) we
- * **apply** it onto the affected Finding rows. Keeping the answer materialized on
- * the Finding means every existing compliance/score/export code path keeps
- * working unchanged, while the source-of-truth table guarantees new machines
- * inherit and edits re-propagate.
- *
- * Precedence (most specific wins, never overwritten by a broader scope):
- *      machine  >  pool  >  platform  >  automated/default
- */
+import { recomputeMachineCompliance } from './machineCompliance';
+import {
+  AnswerContext, AnswerDatabase, answerTransaction, effectivePools, loadAnswerContext, resolveSharedAnswer,
+} from './assessmentHierarchy';
+import { createError } from '../middleware/errorHandler';
 
 export type ManualScope = 'machine' | 'pool' | 'platform';
-
 const SCOPE_RANK: Record<ManualScope, number> = { machine: 3, pool: 2, platform: 1 };
-
 const MANUAL_STATUSES = new Set(['open', 'not_a_finding', 'not_applicable', 'not_reviewed']);
 
 export function isManualStatus(value: unknown): value is string {
   return typeof value === 'string' && MANUAL_STATUSES.has(value);
 }
 
-/** True when an incoming scope is allowed to overwrite a finding's current scope. */
-export function scopeCanOverwrite(
-  incoming: ManualScope,
-  current: 'machine' | 'pool' | 'platform' | null,
-): boolean {
-  if (!current) return true; // automated/default — any manual answer applies
-  return SCOPE_RANK[incoming] >= SCOPE_RANK[current];
+export function scopeCanOverwrite(incoming: ManualScope, current: ManualScope | null): boolean {
+  return !current || SCOPE_RANK[incoming] >= SCOPE_RANK[current];
 }
 
-/** Resolve the set of machine ids covered by a scope. */
 export async function machineIdsForScope(
-  ds: DataSource,
-  scopeType: 'pool' | 'platform',
-  scopeId: string,
+  db: AnswerDatabase, scopeType: 'pool' | 'platform', scopeId: string,
 ): Promise<string[]> {
-  if (scopeType === 'platform') {
-    const machines = await ds.getRepository(MachineEntity).find({ where: { isActive: true } });
-    return machines.filter((m) => platformOf(m) === scopeId).map((m) => m.id);
+  const machines = await db.getRepository(MachineEntity).find({ where: { isActive: true } });
+  if (scopeType === 'platform') return machines.filter((m) => platformOf(m) === scopeId).map((m) => m.id);
+  const [pools, memberships] = await Promise.all([
+    db.getRepository(AssetPoolEntity).find(), db.getRepository(AssetPoolMemberEntity).find(),
+  ]);
+  return machines.filter((m) => effectivePools(pools, memberships, m).some((p) => p.id === scopeId)).map((m) => m.id);
+}
+
+export async function poolsForMachine(db: AnswerDatabase, machine: MachineEntity): Promise<AssetPoolEntity[]> {
+  const [pools, memberships] = await Promise.all([
+    db.getRepository(AssetPoolEntity).find(), db.getRepository(AssetPoolMemberEntity).find(),
+  ]);
+  return effectivePools(pools, memberships, machine);
+}
+
+export async function recomputeCompliance(db: AnswerDatabase, machineIds: string[]): Promise<void> {
+  for (const id of new Set(machineIds)) {
+    const machine = await db.getRepository(MachineEntity).findOne({ where: { id } });
+    if (machine) await recomputeMachineCompliance(db, machine);
   }
+}
 
-  // pool
-  const pool = await ds.getRepository(AssetPoolEntity).findOne({ where: { id: scopeId } });
-  if (!pool) return [];
-  const memberRows = await ds.getRepository(AssetPoolMemberEntity).find({ where: { poolId: scopeId } });
-  const ids = new Set(memberRows.map((r) => r.machineId));
+export function isMachineAnswer(finding: FindingEntity): boolean {
+  return finding.manualAnswerScope === 'machine'
+    || (!finding.manualAnswerScope && finding.sourceType === 'manual' && !finding.inheritedAnswerBaseline);
+}
 
-  if (pool.selectionMode === 'tag' && pool.tagRule && Object.keys(pool.tagRule).length) {
-    const machines = await ds.getRepository(MachineEntity).find({ where: { isActive: true } });
-    for (const m of machines) {
-      const tags = m.tags ?? {};
-      const matches = Object.entries(pool.tagRule).every(([k, v]) => tags[k] === v);
-      if (matches) ids.add(m.id);
+export function materializeSharedAnswer(finding: FindingEntity, answer?: ManualAnswerEntity): boolean {
+  if (isMachineAnswer(finding)) return false;
+  const before = JSON.stringify(finding);
+  const inherited = finding.manualAnswerScope === 'pool' || finding.manualAnswerScope === 'platform';
+  if (answer) {
+    if (!finding.inheritedAnswerBaseline && !inherited) {
+      finding.inheritedAnswerBaseline = {
+        status: finding.status, comments: finding.comments, findingDetails: finding.findingDetails,
+        sourceType: finding.sourceType, reviewedAt: finding.reviewedAt?.toISOString() ?? null,
+      };
     }
-  }
-  return Array.from(ids);
-}
-
-/** Pools (active) a given machine belongs to (explicit + tag membership). */
-export async function poolsForMachine(ds: DataSource, machine: MachineEntity): Promise<AssetPoolEntity[]> {
-  const pools = await ds.getRepository(AssetPoolEntity).find({ where: { status: 'active' } });
-  const explicit = await ds.getRepository(AssetPoolMemberEntity).find({ where: { machineId: machine.id } });
-  const explicitPoolIds = new Set(explicit.map((e) => e.poolId));
-  const tags = machine.tags ?? {};
-  return pools.filter((p) => {
-    if (explicitPoolIds.has(p.id)) return true;
-    if (p.selectionMode === 'tag' && p.tagRule && Object.keys(p.tagRule).length) {
-      return Object.entries(p.tagRule).every(([k, v]) => tags[k] === v);
-    }
-    return false;
-  });
-}
-
-/** Recompute and persist complianceScore for the given machines. */
-export async function recomputeCompliance(ds: DataSource, machineIds: string[]): Promise<void> {
-  if (!machineIds.length) return;
-  const findingRepo = ds.getRepository(FindingEntity);
-  const machineRepo = ds.getRepository(MachineEntity);
-  for (const machineId of machineIds) {
-    const all = await findingRepo.find({ where: { machineId } });
-    const applicable = all.filter((f) => f.status !== 'not_applicable');
-    const passing = all.filter((f) => f.status === 'not_a_finding');
-    const machine = await machineRepo.findOne({ where: { id: machineId } });
-    if (!machine) continue;
-    machine.complianceScore = applicable.length
-      ? Math.round((passing.length / applicable.length) * 100)
-      : 0;
-    await machineRepo.save(machine);
-  }
-}
-
-/**
- * Apply one ManualAnswer onto every covered machine's matching Finding,
- * respecting precedence. Returns the number of findings updated.
- */
-export async function applyManualAnswer(ds: DataSource, answer: ManualAnswerEntity): Promise<number> {
-  const machineIds = await machineIdsForScope(ds, answer.scopeType, answer.scopeId);
-  if (!machineIds.length) return 0;
-
-  const findingRepo = ds.getRepository(FindingEntity);
-  const incomingScope = answer.scopeType as ManualScope;
-  let updated = 0;
-  const touched: string[] = [];
-
-  for (const machineId of machineIds) {
-    const finding = await findingRepo.findOne({ where: { machineId, controlId: answer.controlId } });
-    if (!finding) continue; // machine isn't evaluated against this control
-    if (!scopeCanOverwrite(incomingScope, finding.manualAnswerScope)) continue;
-
     finding.status = answer.status;
-    finding.comments = answer.comments ?? finding.comments;
-    finding.findingDetails = answer.findingDetails ?? finding.findingDetails;
+    finding.comments = answer.comments ?? finding.inheritedAnswerBaseline?.comments ?? '';
+    finding.findingDetails = answer.findingDetails ?? finding.inheritedAnswerBaseline?.findingDetails ?? '';
     finding.sourceType = 'manual';
-    finding.manualAnswerScope = incomingScope;
+    finding.manualAnswerScope = answer.scopeType;
     finding.manualAnswerScopeId = answer.scopeId;
-    finding.reviewedAt = new Date();
-    await findingRepo.save(finding);
-    updated += 1;
-    touched.push(machineId);
+    finding.reviewedAt = answer.updatedAt;
+  } else if (inherited) {
+    const baseline = finding.inheritedAnswerBaseline;
+    finding.status = baseline?.status ?? 'not_reviewed';
+    finding.comments = baseline?.comments ?? '';
+    finding.findingDetails = baseline?.findingDetails ?? '';
+    finding.sourceType = baseline?.sourceType ?? 'resource-graph';
+    finding.reviewedAt = baseline?.reviewedAt ? new Date(baseline.reviewedAt) : null;
+    finding.manualAnswerScope = null;
+    finding.manualAnswerScopeId = null;
+    finding.inheritedAnswerBaseline = null;
   }
+  return before !== JSON.stringify(finding);
+}
 
-  await recomputeCompliance(ds, Array.from(new Set(touched)));
+export async function reconcileMachineAnswers(
+  db: AnswerDatabase, machine: MachineEntity, context: AnswerContext, controlId?: string,
+): Promise<number> {
+  const repo = db.getRepository(FindingEntity);
+  const findings = await repo.find({
+    where: { machineId: machine.id, ...(controlId ? { controlId } : {}) },
+    lock: { mode: 'pessimistic_write' },
+  });
+  const machineControls = new Set(findings.filter(isMachineAnswer).map((finding) => finding.controlId));
+  let updated = 0;
+  for (const finding of findings) {
+    if (machineControls.has(finding.controlId)) continue;
+    const answer = resolveSharedAnswer(context, machine, finding.controlId);
+    if (materializeSharedAnswer(finding, answer)) {
+      await repo.save(finding);
+      updated++;
+    }
+  }
+  if (updated) await recomputeMachineCompliance(db, machine);
   return updated;
 }
 
-/**
- * Upsert a pool/platform manual answer and apply it.
- */
-export async function upsertAndApplyManualAnswer(
-  ds: DataSource,
-  input: {
-    scopeType: 'pool' | 'platform';
-    scopeId: string;
-    controlId: string;
-    status: string;
-    comments?: string | null;
-    findingDetails?: string | null;
-    answeredBy?: string | null;
-  },
-): Promise<{ answer: ManualAnswerEntity; applied: number }> {
-  const repo = ds.getRepository(ManualAnswerEntity);
+/** Re-resolve after membership, parent, or answer changes, including former members. */
+export async function reconcileAllAnswers(db: AnswerDatabase, controlId?: string): Promise<number> {
+  const context = await loadAnswerContext(db);
+  const machines = await db.getRepository(MachineEntity).find();
+  let updated = 0;
+  for (const machine of machines) updated += await reconcileMachineAnswers(db, machine, context, controlId);
+  return updated;
+}
+
+export interface SharedAnswerInput {
+  scopeType: 'pool' | 'platform';
+  scopeId: string;
+  controlId: string;
+  status: string;
+  comments?: string | null;
+  findingDetails?: string | null;
+  answeredBy?: string | null;
+}
+
+export async function saveSharedAnswer(db: AnswerDatabase, input: SharedAnswerInput) {
+  if (!isManualStatus(input.status)) throw createError('Invalid assessment status', 400, 'VALIDATION_ERROR');
+  for (const value of [input.comments, input.findingDetails]) {
+    if (value !== undefined && value !== null && (typeof value !== 'string' || value.length > 100000)) {
+      throw createError('Assessment text must be a string of at most 100000 characters', 400, 'VALIDATION_ERROR');
+    }
+  }
+  const control = await db.getRepository(ControlEntity).findOne({ where: { id: input.controlId } });
+  if (!control) throw createError('Control not found', 404, 'NOT_FOUND');
+  if (input.scopeType === 'pool') {
+    const pool = await db.getRepository(AssetPoolEntity).findOne({ where: { id: input.scopeId, status: 'active' } });
+    if (!pool) throw createError('Active scope not found', 404, 'NOT_FOUND');
+  }
+  const repo = db.getRepository(ManualAnswerEntity);
   let answer = await repo.findOne({
     where: { scopeType: input.scopeType, scopeId: input.scopeId, controlId: input.controlId },
   });
-
-  // Capture vulnId for resilience/display.
-  const control = await ds.getRepository(ControlEntity).findOne({ where: { id: input.controlId } });
-
-  if (!answer) {
-    answer = repo.create({
-      scopeType: input.scopeType,
-      scopeId: input.scopeId,
-      controlId: input.controlId,
-      vulnId: control?.vulnId ?? null,
-    });
-  }
+  answer ??= repo.create({
+    scopeType: input.scopeType, scopeId: input.scopeId, controlId: input.controlId, vulnId: control.vulnId,
+  });
   answer.status = input.status;
-  answer.comments = input.comments ?? null;
-  answer.findingDetails = input.findingDetails ?? null;
-  answer.answeredBy = input.answeredBy ?? answer.answeredBy ?? null;
+  if (input.comments !== undefined) answer.comments = input.comments;
+  if (input.findingDetails !== undefined) answer.findingDetails = input.findingDetails;
+  answer.answeredBy = input.answeredBy ?? null;
   answer = await repo.save(answer);
-
-  const applied = await applyManualAnswer(ds, answer);
+  const context = await loadAnswerContext(db);
+  const machines = await db.getRepository(MachineEntity).find();
+  const targets = new Set(await machineIdsForScope(db, input.scopeType, input.scopeId));
+  const previous = await db.getRepository(FindingEntity).find({ where: {
+    controlId: input.controlId, manualAnswerScope: input.scopeType, manualAnswerScopeId: input.scopeId,
+  } });
+  previous.forEach((f) => targets.add(f.machineId));
+  let applied = 0;
+  for (const machine of machines.filter((m) => targets.has(m.id))) {
+    applied += await reconcileMachineAnswers(db, machine, context, input.controlId);
+  }
   return { answer, applied };
 }
 
-/**
- * Remove a pool/platform manual answer. Findings that were set by this exact
- * scope are reverted to 'not_reviewed' so the broader assertion no longer
- * stands; more-specific (machine) answers are left untouched.
- */
-export async function revertManualAnswer(
-  ds: DataSource,
-  scopeType: 'pool' | 'platform',
-  scopeId: string,
-  controlId: string,
-): Promise<number> {
-  const repo = ds.getRepository(ManualAnswerEntity);
-  const answer = await repo.findOne({ where: { scopeType, scopeId, controlId } });
-  if (!answer) return 0;
-
-  const findingRepo = ds.getRepository(FindingEntity);
-  const machineIds = await machineIdsForScope(ds, scopeType, scopeId);
-  const touched: string[] = [];
-  for (const machineId of machineIds) {
-    const finding = await findingRepo.findOne({ where: { machineId, controlId } });
-    if (!finding) continue;
-    if (finding.manualAnswerScope === scopeType && finding.manualAnswerScopeId === scopeId) {
-      finding.status = 'not_reviewed';
-      finding.manualAnswerScope = null;
-      finding.manualAnswerScopeId = null;
-      finding.reviewedAt = null;
-      await findingRepo.save(finding);
-      touched.push(machineId);
-    }
-  }
-  await repo.remove(answer);
-  await recomputeCompliance(ds, Array.from(new Set(touched)));
-  return touched.length;
+export async function upsertAndApplyManualAnswer(ds: DataSource, input: SharedAnswerInput) {
+  return answerTransaction(ds, (db) => saveSharedAnswer(db, input));
 }
 
-/**
- * Re-apply all applicable platform + pool answers onto one machine. Called when
- * a machine is (re)scanned so newly-discovered machines inherit shared answers.
- * Platform answers are applied first (lowest precedence), then pool answers.
- */
+export async function revertManualAnswer(
+  ds: DataSource, scopeType: 'pool' | 'platform', scopeId: string, controlId: string,
+): Promise<number> {
+  return answerTransaction(ds, async (db) => {
+    const repo = db.getRepository(ManualAnswerEntity);
+    const answer = await repo.findOne({ where: { scopeType, scopeId, controlId } });
+    if (!answer) return 0;
+    await repo.remove(answer);
+    return reconcileAllAnswers(db, controlId);
+  });
+}
+
 export async function reapplyAllForMachine(ds: DataSource, machine: MachineEntity): Promise<number> {
-  const answerRepo = ds.getRepository(ManualAnswerEntity);
-  const findingRepo = ds.getRepository(FindingEntity);
-
-  // platform answers (precedence 1)
-  const platformKey = platformOf(machine);
-  const platformAnswers = await answerRepo.find({ where: { scopeType: 'platform', scopeId: platformKey } });
-
-  // pool answers (precedence 2) — for pools this machine belongs to
-  const pools = await poolsForMachine(ds, machine);
-  const poolAnswers: ManualAnswerEntity[] = [];
-  for (const pool of pools) {
-    poolAnswers.push(...await answerRepo.find({ where: { scopeType: 'pool', scopeId: pool.id } }));
-  }
-
-  let updated = 0;
-  const ordered: Array<{ scope: ManualScope; a: ManualAnswerEntity }> = [
-    ...platformAnswers.map((a) => ({ scope: 'platform' as ManualScope, a })),
-    ...poolAnswers.map((a) => ({ scope: 'pool' as ManualScope, a })),
-  ];
-
-  for (const { scope, a } of ordered) {
-    const finding = await findingRepo.findOne({ where: { machineId: machine.id, controlId: a.controlId } });
-    if (!finding) continue;
-    if (!scopeCanOverwrite(scope, finding.manualAnswerScope)) continue;
-    finding.status = a.status;
-    finding.comments = a.comments ?? finding.comments;
-    finding.findingDetails = a.findingDetails ?? finding.findingDetails;
-    finding.sourceType = 'manual';
-    finding.manualAnswerScope = scope;
-    finding.manualAnswerScopeId = a.scopeId;
-    finding.reviewedAt = new Date();
-    await findingRepo.save(finding);
-    updated += 1;
-  }
-
-  if (updated) await recomputeCompliance(ds, [machine.id]);
-  return updated;
+  return answerTransaction(ds, async (db) => reconcileMachineAnswers(db, machine, await loadAnswerContext(db)));
 }

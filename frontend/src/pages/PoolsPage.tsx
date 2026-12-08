@@ -4,20 +4,21 @@
  * Pools are role-based groups of machines (Domain Controllers, Web Servers,
  * Build Servers…) that let a manual STIG answer be authored once and inherited
  * by every member. This page manages pools and their membership; pool answers
- * themselves are authored from a machine's finding editor ("Apply to all
- * machines in a pool"). Platform-wide scopes are shown for reference.
+ * may form a hierarchy. Answers can be authored at any scope after preview.
  */
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Stack, Text, Spinner, SpinnerSize, MessageBar, MessageBarType,
   DetailsList, DetailsListLayoutMode, SelectionMode, IColumn,
-  PrimaryButton, DefaultButton, Panel, PanelType, TextField, Dropdown,
+  PrimaryButton, DefaultButton, Panel, PanelType, Dropdown,
   IDropdownOption, Label,
 } from '@fluentui/react';
-import { api } from '../hooks/useApi';
+import { api, apiErrorMessage } from '../hooks/useApi';
 import { usePermissions } from '../auth/AuthzProvider';
 import ComplianceBadge from '../components/ComplianceBadge';
+import ScopeAssessment from '../components/ScopeAssessment';
+import AssessmentScopeEditor from '../components/AssessmentScopeEditor';
 import type { Machine, PaginatedResponse } from '../types';
 
 interface PoolRollup {
@@ -29,6 +30,8 @@ interface PoolRollup {
 interface Pool {
   id: string;
   name: string;
+  parentId?: string | null;
+  path?: string;
   description?: string | null;
   role?: string | null;
   selectionMode: 'explicit' | 'tag';
@@ -48,7 +51,7 @@ interface PoolMember {
   resourceGroupName: string;
   isArcConnected: boolean;
   complianceScore: number;
-  membership: 'explicit' | 'tag';
+  membership: 'explicit' | 'tag' | 'descendant';
 }
 
 function CatPills({ rollup }: { rollup: PoolRollup }) {
@@ -83,8 +86,26 @@ interface PlatformRow {
   answerCount: number;
 }
 
+async function loadAllMachines(signal?: AbortSignal): Promise<Machine[]> {
+  const machines: Machine[] = [];
+  let total = 0;
+  for (let page = 1; page === 1 || machines.length < total; page++) {
+    const response = await api.get<PaginatedResponse<Machine>>('/api/machines', {
+      params: { page, pageSize: 200 }, signal,
+    });
+    total = response.data.total;
+    if (!response.data.data.length && machines.length < total) {
+      throw new Error('Machine inventory changed while loading. Refresh and retry.');
+    }
+    machines.push(...response.data.data);
+  }
+  return machines;
+}
+
 export default function PoolsPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const selectedPoolId = searchParams.get('poolId');
   const { has } = usePermissions();
   const canManage = has('collection:manage');
   const [pools, setPools] = useState<Pool[]>([]);
@@ -94,18 +115,15 @@ export default function PoolsPage() {
 
   // Create-pool panel
   const [creating, setCreating] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newRole, setNewRole] = useState('');
-  const [newDescription, setNewDescription] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [editingScope, setEditingScope] = useState(false);
 
   // Detail panel
   const [detail, setDetail] = useState<PoolDetail | null>(null);
   const [allMachines, setAllMachines] = useState<Machine[]>([]);
   const [addMachineId, setAddMachineId] = useState('');
 
-  async function load() {
-    setLoading(true);
+  async function load(refreshOnly = false) {
+    if (!refreshOnly) setLoading(true);
     setError(null);
     try {
       const [poolsRes, platformsRes] = await Promise.all([
@@ -114,8 +132,8 @@ export default function PoolsPage() {
       ]);
       setPools(poolsRes.data.data);
       setPlatforms(platformsRes.data.data);
-    } catch (e: any) {
-      setError(e?.response?.data?.error || e.message);
+    } catch (e: unknown) {
+      setError(apiErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -123,37 +141,37 @@ export default function PoolsPage() {
 
   useEffect(() => { load(); }, []);
 
-  async function createPool() {
-    if (!newName.trim()) { alert('Name is required'); return; }
-    setSaving(true);
-    try {
-      await api.post('/api/pools', {
-        name: newName.trim(),
-        role: newRole.trim() || undefined,
-        description: newDescription.trim() || undefined,
-        selectionMode: 'explicit',
+  useEffect(() => {
+    if (!selectedPoolId) return;
+    const controller = new AbortController();
+    void Promise.all([
+      api.get<PoolDetail>(`/api/pools/${encodeURIComponent(selectedPoolId)}`, { signal: controller.signal }),
+      loadAllMachines(controller.signal),
+    ])
+      .then(([response, machines]) => {
+        if (controller.signal.aborted) return;
+        setDetail(response.data);
+        setAllMachines(machines);
+        setAddMachineId('');
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Unable to open selected pool');
       });
-      setCreating(false);
-      setNewName(''); setNewRole(''); setNewDescription('');
-      await load();
-    } catch (e: any) {
-      alert(`Create failed: ${e?.response?.data?.error || e.message}`);
-    } finally {
-      setSaving(false);
-    }
-  }
+    return () => controller.abort();
+  }, [selectedPoolId]);
 
   async function openDetail(poolId: string) {
     try {
       const [d, machinesRes] = await Promise.all([
         api.get<PoolDetail>(`/api/pools/${poolId}`),
-        allMachines.length ? Promise.resolve(null) : api.get<PaginatedResponse<Machine>>('/api/machines?pageSize=500'),
+        loadAllMachines(),
       ]);
-      if (machinesRes) setAllMachines(machinesRes.data.data);
+      setAllMachines(machinesRes);
       setDetail(d.data);
       setAddMachineId('');
-    } catch (e: any) {
-      alert(`Failed to load pool: ${e?.response?.data?.error || e.message}`);
+      setEditingScope(false);
+    } catch (e: unknown) {
+      alert(`Failed to load scope: ${apiErrorMessage(e)}`);
     }
   }
 
@@ -163,8 +181,8 @@ export default function PoolsPage() {
       await api.post(`/api/pools/${detail.id}/members`, { machineIds: [addMachineId] });
       await openDetail(detail.id);
       await load();
-    } catch (e: any) {
-      alert(`Add failed: ${e?.response?.data?.error || e.message}`);
+    } catch (e: unknown) {
+      alert(`Add failed: ${apiErrorMessage(e)}`);
     }
   }
 
@@ -174,27 +192,27 @@ export default function PoolsPage() {
       await api.delete(`/api/pools/${detail.id}/members/${machineId}`);
       await openDetail(detail.id);
       await load();
-    } catch (e: any) {
-      alert(`Remove failed: ${e?.response?.data?.error || e.message}`);
+    } catch (e: unknown) {
+      alert(`Remove failed: ${apiErrorMessage(e)}`);
     }
   }
 
   async function archivePool(poolId: string) {
-    if (!confirm('Archive this pool? Membership is kept but the pool is hidden.')) return;
+    if (!confirm('Archive this scope? Its shared answers stop applying. Descendants must be moved or archived first; machine exceptions are preserved.')) return;
     try {
       await api.delete(`/api/pools/${poolId}`);
       setDetail(null);
       await load();
-    } catch (e: any) {
-      alert(`Archive failed: ${e?.response?.data?.error || e.message}`);
+    } catch (e: unknown) {
+      alert(`Archive failed: ${apiErrorMessage(e)}`);
     }
   }
 
   const poolColumns: IColumn[] = [
     {
-      key: 'name', name: 'Pool', minWidth: 200, isResizable: true,
+      key: 'name', name: 'Assessment hierarchy', minWidth: 280, isResizable: true,
       onRender: (p: Pool) => (
-        <a href="#" style={{ color: '#0078d4' }} onClick={(e) => { e.preventDefault(); openDetail(p.id); }}>{p.name}</a>
+        <a href="#" style={{ color: '#0078d4' }} onClick={(e) => { e.preventDefault(); openDetail(p.id); }}>{p.path || p.name}</a>
       ),
     },
     { key: 'role', name: 'Role', minWidth: 140, onRender: (p: Pool) => p.role || '—' },
@@ -241,13 +259,13 @@ export default function PoolsPage() {
   return (
     <Stack tokens={{ childrenGap: 20 }}>
       <Stack horizontal horizontalAlign="space-between" verticalAlign="center">
-        <Text variant="xxLarge" style={{ fontWeight: 700 }}>Asset Pools</Text>
-        {canManage && <PrimaryButton iconProps={{ iconName: 'Add' }} text="New Pool" onClick={() => setCreating(true)} />}
+        <Text variant="xxLarge" style={{ fontWeight: 700 }}>Assessment Hierarchy / Asset Pools</Text>
+        {canManage && <PrimaryButton iconProps={{ iconName: 'Add' }} text="New Scope" onClick={() => setCreating(true)} />}
       </Stack>
 
       <Text style={{ color: '#605e5c' }}>
-        Group machines by role so a manual STIG answer can be authored once and inherited by every
-        member. Author answers from a machine's finding editor using “Apply to all machines in a pool”.
+        Build scopes such as Cloud &gt; Azure &gt; Active Directory Domain &gt; Server 2022 &gt; Member Servers.
+        Open a scope to assess a rule once for its descendants. Child and machine exceptions take precedence.
       </Text>
 
       {error && <MessageBar messageBarType={MessageBarType.error} onDismiss={() => setError(null)}>{error}</MessageBar>}
@@ -258,7 +276,8 @@ export default function PoolsPage() {
         </div>
         {pools.length === 0
           ? <div style={{ padding: 20, color: '#605e5c' }}>No pools yet.{canManage ? ' Create one to get started.' : ''}</div>
-          : <DetailsList items={pools} columns={poolColumns} layoutMode={DetailsListLayoutMode.justified} selectionMode={SelectionMode.none} />}
+          : <DetailsList items={[...pools].sort((a, b) => (a.path || a.name).localeCompare(b.path || b.name))}
+              columns={poolColumns} layoutMode={DetailsListLayoutMode.justified} selectionMode={SelectionMode.none} />}
       </div>
 
       {/* Platforms summary */}
@@ -284,23 +303,10 @@ export default function PoolsPage() {
         isOpen={creating}
         onDismiss={() => setCreating(false)}
         type={PanelType.medium}
-        headerText="New Asset Pool"
-        isFooterAtBottom
-        onRenderFooterContent={() => (
-          <Stack horizontal tokens={{ childrenGap: 8 }}>
-            <PrimaryButton text={saving ? 'Creating…' : 'Create'} disabled={saving} onClick={createPool} />
-            <DefaultButton text="Cancel" onClick={() => setCreating(false)} />
-          </Stack>
-        )}
+        headerText="New Assessment Scope"
       >
-        <Stack tokens={{ childrenGap: 14 }} style={{ padding: '16px 0' }}>
-          <TextField label="Name" required value={newName} onChange={(_e, v) => setNewName(v || '')} placeholder="e.g. Domain Controllers" />
-          <TextField label="Role" value={newRole} onChange={(_e, v) => setNewRole(v || '')} placeholder="e.g. Domain Controller" />
-          <TextField label="Description" multiline rows={3} value={newDescription} onChange={(_e, v) => setNewDescription(v || '')} />
-          <Text style={{ color: '#605e5c', fontSize: 12 }}>
-            Machines are added explicitly after creation. Open the pool to add members.
-          </Text>
-        </Stack>
+        {creating && <AssessmentScopeEditor pools={pools} onCancel={() => setCreating(false)}
+          onSaved={async () => { setCreating(false); await load(); }} />}
       </Panel>
 
       {/* Detail panel */}
@@ -317,9 +323,18 @@ export default function PoolsPage() {
                 {detail.role && <Text style={{ color: '#605e5c' }}>Role: {detail.role}</Text>}
                 <Text style={{ color: '#605e5c' }}>{detail.memberCount} machines · {detail.answerCount} shared answers · {detail.selectionMode} membership</Text>
               </Stack>
-              {canManage && <DefaultButton text="Archive Pool" iconProps={{ iconName: 'Archive' }} onClick={() => archivePool(detail.id)} />}
+              {canManage && <Stack horizontal tokens={{ childrenGap: 8 }}>
+                <DefaultButton text="Edit scope" onClick={() => setEditingScope(true)} />
+                <DefaultButton text="Archive Scope" iconProps={{ iconName: 'Archive' }} onClick={() => archivePool(detail.id)} />
+              </Stack>}
             </Stack>
             {detail.description && <Text>{detail.description}</Text>}
+            <Text>{detail.path}</Text>
+            {editingScope && <AssessmentScopeEditor key={detail.id} scope={detail} pools={pools}
+              onCancel={() => setEditingScope(false)} onSaved={async () => { await openDetail(detail.id); await load(); }} />}
+
+            <ScopeAssessment key={detail.id} poolId={detail.id}
+              onApplied={async () => { await openDetail(detail.id); await load(true); }} />
 
             {detail.memberCount > 0 && (
               <Stack horizontal verticalAlign="center" tokens={{ childrenGap: 12 }} style={{

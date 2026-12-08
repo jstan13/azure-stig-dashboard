@@ -2,8 +2,8 @@
  * Machine Detail Page
  * Shows per-control findings, evidence, remediation steps, and an export button.
  */
-import { useEffect, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useState } from 'react';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Stack, Text, Spinner, SpinnerSize, MessageBar, MessageBarType,
   DefaultButton, PrimaryButton, DetailsList, DetailsListLayoutMode,
@@ -11,10 +11,10 @@ import {
   Panel, PanelType, Label, Dropdown, IDropdownOption, TextField,
   ChoiceGroup, IChoiceGroupOption, SearchBox,
 } from '@fluentui/react';
-import { api } from '../hooks/useApi';
+import { api, apiErrorMessage } from '../hooks/useApi';
 import { usePermissions } from '../auth/AuthzProvider';
 import ComplianceDonut from '../components/ComplianceDonut';
-import ComplianceBadge from '../components/ComplianceBadge';
+import { formatScore } from '../utils/score';
 import type { MachineDetail, Finding } from '../types';
 
 const FINDINGS_PAGE_SIZE = 50;
@@ -64,11 +64,12 @@ function statusBadge(status: string) {
 
 export default function MachinePage() {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
   const rrNavigate = useNavigate();
   // React Router v7's navigate() returns `void | Promise<void>`; wrap it so the
   // Fluent UI command-bar handlers stay strictly void-returning.
   const navigate = (path: string): void => { void rrNavigate(path); };
-  const { has } = usePermissions();
+  const { has, me } = usePermissions();
   const [machine, setMachine] = useState<MachineDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -83,13 +84,15 @@ export default function MachinePage() {
   const [saving, setSaving] = useState(false);
   const [visibleFindingCount, setVisibleFindingCount] = useState(FINDINGS_PAGE_SIZE);
   const [findingSearch, setFindingSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
-  const [severityFilter, setSeverityFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState(searchParams.get('findingStatus') === 'not_evaluated' ? '' : searchParams.get('findingStatus') || '');
+  const [severityFilter, setSeverityFilter] = useState(searchParams.get('severity') || '');
+  const [showMissing, setShowMissing] = useState(searchParams.get('findingStatus') === 'not_evaluated');
   const [sortKey, setSortKey] = useState<FindingSortKey | null>(null);
   const [sortDescending, setSortDescending] = useState(false);
 
-  async function load() {
+  const load = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await api.get<MachineDetail>(`/api/machines/${id}`);
       setMachine(res.data);
@@ -98,12 +101,19 @@ export default function MachinePage() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [id]);
 
   useEffect(() => {
     setVisibleFindingCount(FINDINGS_PAGE_SIZE);
     void load();
-  }, [id]);
+  }, [id, load]);
+
+  useEffect(() => {
+    const status = searchParams.get('findingStatus') || '';
+    setStatusFilter(status === 'not_evaluated' ? '' : status);
+    setShowMissing(status === 'not_evaluated');
+    setSeverityFilter(searchParams.get('severity') || '');
+  }, [searchParams]);
 
   useEffect(() => {
     setVisibleFindingCount(FINDINGS_PAGE_SIZE);
@@ -154,10 +164,21 @@ export default function MachinePage() {
       setSelectedFinding(null);
       await load();
     } catch (e: any) {
-      alert(`Save failed: ${e.message}`);
+      alert(`Save failed: ${apiErrorMessage(e)}`);
     } finally {
       setSaving(false);
     }
+  }
+
+  async function resumeInheritance() {
+    if (!selectedFinding || !window.confirm('Remove this machine exception and use the applicable shared answer? If none exists, the result becomes Not Reviewed.')) return;
+    setSaving(true);
+    try {
+      await api.delete(`/api/machines/${id}/findings/${selectedFinding.id}/manual-answer`);
+      setSelectedFinding(null);
+      await load();
+    } catch (err) { alert(`Unable to resume inheritance: ${apiErrorMessage(err)}`); }
+    finally { setSaving(false); }
   }
 
   const commandItems: ICommandBarItemProps[] = [
@@ -181,6 +202,7 @@ export default function MachinePage() {
   ];
 
   const canEditFindings = has('findings:write');
+  const canInherit = !!me?.permissions.includes('findings:write');
 
   function sortByColumn(column: IColumn): void {
     const nextKey = column.key as FindingSortKey;
@@ -210,10 +232,12 @@ export default function MachinePage() {
         {statusBadge(f.status)}
         {(f.manualAnswerScope === 'pool' || f.manualAnswerScope === 'platform') && (
           <span
-            title={`Inherited from ${f.manualAnswerScope} answer`}
+            title={`Inherited from ${f.manualAnswerScope === 'pool'
+              ? machine?.pools?.find((p) => p.id === f.manualAnswerScopeId)?.name ?? f.manualAnswerScopeId
+              : 'platform'} answer`}
             style={{ background: '#eff6fc', color: '#0078d4', padding: '1px 6px', borderRadius: 8, fontSize: 10, fontWeight: 600 }}
           >
-            {f.manualAnswerScope === 'pool' ? 'Pool' : 'Platform'}
+            {f.manualAnswerScope === 'pool' ? 'Scope' : 'Platform'}
           </span>
         )}
       </Stack>
@@ -262,6 +286,10 @@ export default function MachinePage() {
   });
   const visibleFindings = sortedFindings.slice(0, visibleFindingCount);
   const remainingFindings = sortedFindings.length - visibleFindings.length;
+  const missingControls = (machine.missingControls ?? []).filter((control) =>
+    (!severityFilter || control.severity === severityFilter)
+    && (!normalizedSearch || [control.id, control.vulnId, control.stigId, control.title]
+      .some((value) => value?.toLowerCase().includes(normalizedSearch))));
 
   return (
     <Stack tokens={{ childrenGap: 20 }}>
@@ -280,7 +308,7 @@ export default function MachinePage() {
           <Text style={{ color: '#605e5c' }}>{machine.osType} — {machine.osVersion}</Text>
           <Text style={{ color: '#a19f9d', fontSize: 12 }}>{machine.resourceId}</Text>
           <Text style={{ color: '#605e5c' }}>RG: {machine.resourceGroupName} | Location: {machine.location}</Text>
-          {machine.lastScanDate && <Text style={{ color: '#605e5c' }}>Last scanned: {new Date(machine.lastScanDate).toLocaleString()}</Text>}
+          {machine.lastScanDate && <Text style={{ color: '#605e5c' }}>Last collection / scan attempt: {new Date(machine.lastScanDate).toLocaleString()}</Text>}
         </Stack>
         <div style={{ background: '#fff', border: '1px solid #edebe9', borderRadius: 8, padding: 16 }}>
           <ComplianceDonut
@@ -288,6 +316,8 @@ export default function MachinePage() {
             notAFinding={summary.notAFinding}
             notApplicable={summary.notApplicable}
             notReviewed={summary.notReviewed}
+            notEvaluated={summary.notEvaluated}
+            score={summary.complianceScore}
             size={220}
           />
         </div>
@@ -319,8 +349,70 @@ export default function MachinePage() {
               {s.value} {s.label}
             </button>
           ))}
+          <button type="button"
+            aria-pressed={showMissing}
+            onClick={() => setShowMissing((value) => !value)}
+            title="Rules the applicable benchmark expects that have no result for this machine. They count against the score."
+            style={{ background: '#fffbe6', color: '#835b00', padding: '6px 16px', borderRadius: 6, fontWeight: 600, border: '1px dashed #c7a200', cursor: 'pointer', textAlign: 'left' }}
+          >
+            {summary.notEvaluated} Not Evaluated (no result)
+          </button>
+        </Stack>
+
+        {/* Score basis, so the percentage can be audited */}
+        <Stack tokens={{ childrenGap: 6 }} styles={{ root: { maxWidth: 420 } }}>
+          <Text style={{ fontWeight: 600 }}>
+            Score: {formatScore(summary.complianceScore)}% = {summary.notAFinding} Not a Finding ÷ {summary.scoredRules} scored rules
+          </Text>
+          <Text style={{ color: '#605e5c', fontSize: 12 }}>
+            Scored rules = Open + Not a Finding + Not Reviewed + Not Evaluated. Not Applicable is excluded. The percentage is truncated, so 100% means every scored rule passes.
+          </Text>
+          {summary.scoreBasis === 'benchmark' ? (
+            <Text style={{ color: '#605e5c', fontSize: 12 }}>
+              Benchmark has {summary.expectedRules} rules; {summary.expectedRules! - summary.notEvaluated} have a result.
+            </Text>
+          ) : (
+            <MessageBar messageBarType={MessageBarType.warning} isMultiline>
+              No active imported OS benchmark could be resolved for this host. Required-rule coverage is unknown; this percentage is not proof of STIG compliance.
+            </MessageBar>
+          )}
+          <Text style={{ color: '#605e5c', fontSize: 12 }}>
+            Evidence: {summary.evidence.inGuestScan} in-guest scan · {summary.evidence.manual} manual · {summary.evidence.azureControlPlane} Azure Policy/Defender only · {summary.evidence.other} other
+          </Text>
+          {summary.outOfScope > 0 && (
+            <Text style={{ color: '#605e5c', fontSize: 12 }}>
+              {summary.outOfScope} stored result(s) belong to rules outside the applicable benchmark version and are not scored.
+            </Text>
+          )}
+          {(machine.benchmarks ?? []).map((benchmark) => (
+            <Text key={benchmark.id} style={{ fontSize: 12 }}>
+              Required baseline: {benchmark.title} {benchmark.version}
+            </Text>
+          ))}
         </Stack>
       </Stack>
+
+      {showMissing && (
+        <div style={{ background: '#fff', border: '1px solid #edebe9', borderRadius: 8, padding: 20 }}>
+          <Text variant="large" style={{ fontWeight: 600 }}>Required rules without current-release results ({missingControls.length})</Text>
+          <Text block style={{ margin: '8px 0', color: '#605e5c' }}>
+            No pass or failure has been established. Scanner limitations and outdated-release evidence do not remove these rules from the score.
+          </Text>
+          <DetailsList items={missingControls.slice(0, visibleFindingCount)} selectionMode={SelectionMode.none}
+            columns={[
+              { key: 'vulnId', name: 'Vuln ID', fieldName: 'vulnId', minWidth: 80 },
+              { key: 'stigId', name: 'Rule', fieldName: 'stigId', minWidth: 110 },
+              { key: 'title', name: 'Title', fieldName: 'title', minWidth: 260, isResizable: true },
+              { key: 'severity', name: 'Severity', fieldName: 'severity', minWidth: 80 },
+              { key: 'check', name: 'Check procedure', minWidth: 220, isResizable: true,
+                onRender: (control) => <details><summary>View check</summary><Text block>{control.checkContent || 'No check procedure imported'}</Text></details> },
+            ]} />
+          {missingControls.length > visibleFindingCount && (
+            <DefaultButton text={`Show more (${missingControls.length - visibleFindingCount} remaining)`}
+              onClick={() => setVisibleFindingCount((count) => count + FINDINGS_PAGE_SIZE)} />
+          )}
+        </div>
+      )}
 
       {/* Findings table */}
       <div style={{ background: '#fff', border: '1px solid #edebe9', borderRadius: 8 }}>
@@ -397,6 +489,8 @@ export default function MachinePage() {
         onRenderFooterContent={() => (
           <Stack horizontal tokens={{ childrenGap: 8 }}>
             <PrimaryButton text={saving ? 'Saving…' : 'Save'} disabled={saving} onClick={saveFinding} />
+            {selectedFinding?.manualAnswerScope === 'machine' &&
+              <DefaultButton text="Use inherited answer" disabled={saving} onClick={resumeInheritance} />}
             <DefaultButton text="Cancel" onClick={() => setSelectedFinding(null)} />
           </Stack>
         )}
@@ -433,12 +527,13 @@ export default function MachinePage() {
                   { key: 'machine', text: 'This machine only' },
                   {
                     key: 'pool',
-                    text: 'All machines in a pool',
-                    disabled: !machine?.pools?.length,
+                    text: 'All machines in a scope and its descendants',
+                    disabled: !machine?.pools?.length || !canInherit,
                   } as IChoiceGroupOption,
                   {
                     key: 'platform',
                     text: `All machines on platform${machine?.platform ? ` (${machine.platform.label})` : ''}`,
+                    disabled: !canInherit,
                   },
                 ]}
                 onChange={(_e, o) => setApplyScope((o?.key as 'machine' | 'pool' | 'platform') || 'machine')}
@@ -458,7 +553,8 @@ export default function MachinePage() {
                 </Text>
               )}
               <Text style={{ display: 'block', marginTop: 6, color: '#605e5c', fontSize: 12 }}>
-                Pool/platform answers are authored once and inherited by every member; a machine-specific answer always takes precedence.
+                Scope/platform answers are authored once and inherited by current and future members.
+                Child-scope and machine-specific answers take precedence, including an existing exception on this machine.
               </Text>
             </div>
             {selectedFinding.control?.checkContent && (

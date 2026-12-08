@@ -1,23 +1,21 @@
 import { DataSource } from 'typeorm';
 import { MachineEntity } from '../models/Machine';
-import { StigBenchmarkEntity } from '../models/StigBenchmark';
-import { StigVersionEntity } from '../models/StigVersion';
 import { ScanEntity } from '../models/Scan';
-import { FindingEntity } from '../models/Finding';
-import {
-  isPowerStigVersionSupported,
-  powerStigBenchmarkKey,
-  resolvePowerStigBenchmark,
-  runPowerStigAudit,
-} from '../scanning/powerStigRunner';
+import { runPowerStigAudit } from '../scanning/powerStigRunner';
 import { parseStigResults } from '../scanning/dscResultParser';
 import { runOpenScapScan } from '../scanning/openScapRunner';
 import { logger } from '../utils/logger';
+import { recomputeMachineCompliance } from './machineCompliance';
+import { ApplicableStig, isOperatingSystemBenchmark, resolveApplicableStigs } from './stigApplicability';
+import { isPowerStigVersionSupported } from '../scanning/powerStigSupport';
+import { reapplyAllForMachine } from './manualAnswers';
 
-export interface ApplicableStig {
-  benchmark: StigBenchmarkEntity;
-  version: StigVersionEntity;
-}
+export {
+  benchmarkAppliesToMachine,
+  isOperatingSystemBenchmark,
+  resolveApplicableStigs,
+} from './stigApplicability';
+export type { ApplicableStig } from './stigApplicability';
 
 export interface AssessmentSummary {
   attempted: number;
@@ -30,128 +28,30 @@ function descriptor(value: string | undefined): string {
   return (value ?? '').toLowerCase().replace(/[_-]+/g, ' ');
 }
 
-function hasAny(value: string, candidates: string[]): boolean {
-  return candidates.some((candidate) => value.includes(candidate));
-}
-
-export function isOperatingSystemBenchmark(benchmark: Pick<StigBenchmarkEntity, 'benchmarkId' | 'title' | 'category'>): boolean {
-  const category = descriptor(benchmark.category);
-  const identity = descriptor(`${benchmark.benchmarkId} ${benchmark.title}`);
-  return category === 'operating system' || category === 'os' || hasAny(identity, [
-    'windows 10', 'windows 11', 'windows server', 'ubuntu', 'red hat enterprise linux',
-    'rhel', 'centos', 'suse linux',
-  ]);
-}
-
-export function benchmarkAppliesToMachine(
-  machine: Pick<MachineEntity, 'osType' | 'osVersion' | 'isArcConnected'>,
-  benchmark: Pick<StigBenchmarkEntity, 'benchmarkId' | 'title' | 'category' | 'platform'>,
-): boolean {
-  if (!isOperatingSystemBenchmark(benchmark)) return false;
-
-  const machineOs = descriptor(`${machine.osType} ${machine.osVersion ?? ''}`);
-  const benchmarkOs = descriptor(`${benchmark.benchmarkId} ${benchmark.title} ${benchmark.platform ?? ''}`);
-  const machineIsWindows = machineOs.includes('windows');
-  const benchmarkIsWindows = benchmarkOs.includes('windows');
-  const machineIsLinux = hasAny(machineOs, ['linux', 'ubuntu', 'rhel', 'red hat', 'centos', 'suse']);
-  const benchmarkIsLinux = hasAny(benchmarkOs, ['linux', 'ubuntu', 'rhel', 'red hat', 'centos', 'suse']);
-
-  if (benchmarkIsWindows !== machineIsWindows || benchmarkIsLinux !== machineIsLinux) return false;
-  if (!machineIsWindows && !machineIsLinux) return false;
-
-  if (machineIsWindows) {
-    const machineIsServer = machineOs.includes('server') || /(?:^|\s)20(?:12|16|19|22|25)(?:\s|$)/.test(machineOs);
-    const benchmarkIsServer = benchmarkOs.includes('server');
-    if (machineIsServer !== benchmarkIsServer) return false;
+export function getBenchmarkAssessmentSupport(
+  benchmark: Pick<ApplicableStig['benchmark'], 'benchmarkId' | 'title' | 'category'>,
+  version?: string | null,
+): { supported: true; reason: null } | { supported: false; reason: string } {
+  if (!isOperatingSystemBenchmark(benchmark)) {
+    return { supported: false, reason: 'Automatic applicability and assessment are currently limited to OS benchmarks' };
   }
-
-  if (machineIsWindows) {
-    const releases = ['10', '11', '2012', '2016', '2019', '2022', '2025'];
-    const benchmarkRelease = releases.find((release) =>
-      new RegExp(`(?:^|\\s)${release}(?:\\s|$)`).test(benchmarkOs),
-    );
-    if (benchmarkRelease && !new RegExp(`(?:^|\\s)${benchmarkRelease}(?:\\s|$)`).test(machineOs)) {
-      return false;
-    }
-
-    if (!resolvePowerStigBenchmark(benchmark.benchmarkId)) return false;
+  if (!version) return { supported: false, reason: 'No imported release is available for assessment' };
+  if (descriptor(`${benchmark.benchmarkId} ${benchmark.title}`).includes('windows')) {
+    return isPowerStigVersionSupported(benchmark.benchmarkId, version)
+      ? { supported: true, reason: null }
+      : { supported: false, reason: `PowerSTIG does not yet support ${benchmark.benchmarkId} ${version}; current rules remain unevaluated` };
   }
-
-  const distros = [
-    ['ubuntu', ['ubuntu']],
-    ['rhel', ['rhel', 'red hat']],
-    ['centos', ['centos']],
-    ['suse', ['suse']],
-  ] as const;
-  const benchmarkDistro = distros.find(([, aliases]) => hasAny(benchmarkOs, [...aliases]));
-  if (benchmarkDistro && !hasAny(machineOs, [...benchmarkDistro[1]])) return false;
-  if (benchmarkDistro) {
-    const distroPattern = benchmarkDistro[1].map((alias) => alias.replace(' ', '\\s+')).join('|');
-    const benchmarkRelease = benchmarkOs.match(new RegExp(`(?:${distroPattern})\\s+(\\d{1,2})`))?.[1];
-    const machineRelease = machineOs.match(new RegExp(`(?:${distroPattern})\\s+(\\d{1,2})`))?.[1];
-    if (benchmarkRelease && machineRelease !== benchmarkRelease) return false;
-  }
-
-  // The current OpenSCAP runner executes through Azure Arc Run Command.
-  if (machineIsLinux && !machine.isArcConnected) return false;
-  return true;
-}
-
-export async function resolveApplicableStigs(
-  dataSource: DataSource,
-  machine: MachineEntity,
-  benchmarkId?: string,
-  versionName?: string,
-): Promise<ApplicableStig[]> {
-  const benchmarks = await dataSource.getRepository(StigBenchmarkEntity).find({ relations: ['versions'] });
-  const activeBenchmarks = benchmarks.filter((benchmark) => benchmark.active);
-  const selectedPowerStigFamilies = new Set<string>();
-
-  return activeBenchmarks.flatMap((benchmark) => {
-    if (benchmarkId && benchmark.benchmarkId !== benchmarkId) return [];
-    if (!benchmarkAppliesToMachine(machine, benchmark)) return [];
-    const powerStigBenchmark = resolvePowerStigBenchmark(benchmark.benchmarkId);
-    const familyKey = powerStigBenchmarkKey(benchmark.benchmarkId);
-    if (!benchmarkId && familyKey && selectedPowerStigFamilies.has(familyKey)) return [];
-
-    const candidates = powerStigBenchmark && !benchmarkId && !versionName
-      ? benchmarks.filter((candidate) =>
-          powerStigBenchmarkKey(candidate.benchmarkId) === familyKey
-          && benchmarkAppliesToMachine(machine, candidate),
-        )
-      : [benchmark];
-    const selection = candidates
-      .flatMap((candidateBenchmark) => candidateBenchmark.versions.map((version) => ({
-        benchmark: candidateBenchmark,
-        version,
-      })))
-      .filter(({ benchmark: candidateBenchmark, version }) => {
-        if (versionName) return version.version === versionName;
-        if (powerStigBenchmark) {
-          return isPowerStigVersionSupported(candidateBenchmark.benchmarkId, version.version);
-        }
-        return version.status === 'active';
-      })
-      .sort((left, right) => right.version.importedAt.getTime() - left.version.importedAt.getTime())[0];
-
-    if (selection && familyKey) selectedPowerStigFamilies.add(familyKey);
-    return selection ? [selection] : [];
-  });
-}
-
-async function updateMachineCompliance(dataSource: DataSource, machine: MachineEntity): Promise<void> {
-  const findings = await dataSource.getRepository(FindingEntity).find({ where: { machineId: machine.id } });
-  const applicable = findings.filter((finding) => finding.status !== 'not_applicable');
-  const passing = findings.filter((finding) => finding.status === 'not_a_finding');
-  machine.complianceScore = applicable.length ? Math.round((passing.length / applicable.length) * 100) : 0;
-  machine.lastScanDate = new Date();
-  await dataSource.getRepository(MachineEntity).save(machine);
+  return {
+    supported: false,
+    reason: 'Linux reassessment requires a verified executable SCAP data stream/profile; imported manual STIG packages cannot supply it',
+  };
 }
 
 async function assessMachineStig(
   dataSource: DataSource,
   machine: MachineEntity,
   applicable: ApplicableStig,
+  triggeredBy = 'comprehensive-scan',
 ): Promise<void> {
   const { benchmark, version } = applicable;
   const scanRepo = dataSource.getRepository(ScanEntity);
@@ -160,13 +60,15 @@ async function assessMachineStig(
     machineName: machine.name,
     subscriptionId: machine.subscriptionId,
     resourceGroupName: machine.resourceGroupName,
-    triggeredBy: 'comprehensive-scan',
+    triggeredBy,
     scanType: 'stig-assessment',
     status: 'running',
     startedAt: new Date(),
   }));
 
   try {
+    const support = getBenchmarkAssessmentSupport(benchmark, version.version);
+    if (!support.supported) throw new Error(support.reason);
     const machineOs = descriptor(`${machine.osType} ${machine.osVersion ?? ''}`);
     if (machineOs.includes('windows')) {
       const result = await runPowerStigAudit({
@@ -188,6 +90,7 @@ async function assessMachineStig(
         stigVersionId: version.id,
         runCommandJobId: result.jobId,
       }, dataSource);
+      if (parsed.rulesProcessed === 0) throw new Error('PowerSTIG returned no matching rule results');
       scan.totalControls = parsed.rulesProcessed;
       scan.openFindings = parsed.failCount;
       scan.compliantControls = parsed.passCount;
@@ -196,9 +99,11 @@ async function assessMachineStig(
       await runOpenScapScan(machine, scan, {
         benchmarkXccdfUrl: benchmark.sourceUrl,
         profileName: 'xccdf_mil.disa.stig_profile_CAT_I_II_III',
+        stigVersionId: version.id,
         dataStream: benchmark.benchmarkId,
       }, dataSource);
     }
+    await reapplyAllForMachine(dataSource, machine);
     scan.status = 'completed';
   } catch (error: any) {
     scan.status = 'failed';
@@ -207,11 +112,23 @@ async function assessMachineStig(
   } finally {
     scan.completedAt = new Date();
     await scanRepo.save(scan);
-    await updateMachineCompliance(dataSource, machine);
+    machine.lastScanDate = new Date();
+    await recomputeMachineCompliance(dataSource, machine);
   }
 }
 
 export async function assessApplicableStigs(
+  dataSource: DataSource,
+  machines: MachineEntity[],
+  benchmarkId?: string,
+  versionName?: string,
+): Promise<AssessmentSummary> {
+  return withAssessmentLock(dataSource, () =>
+    assessApplicableStigsUnlocked(dataSource, machines, benchmarkId, versionName),
+  );
+}
+
+async function assessApplicableStigsUnlocked(
   dataSource: DataSource,
   machines: MachineEntity[],
   benchmarkId?: string,
@@ -238,4 +155,39 @@ export async function assessApplicableStigs(
     }
   }
   return summary;
+}
+
+export class AssessmentBusyError extends Error {
+  constructor() {
+    super('Another remote STIG assessment is running; retry after it completes');
+    this.name = 'AssessmentBusyError';
+  }
+}
+
+export async function assessRequiredStig(
+  ds: DataSource,
+  machine: MachineEntity,
+  applicable: ApplicableStig,
+): Promise<void> {
+  return withAssessmentLock(ds, () => assessMachineStig(ds, machine, applicable, 'baseline-reassessment'));
+}
+
+async function withAssessmentLock<T>(ds: DataSource, action: () => Promise<T>): Promise<T> {
+  const runner = ds.createQueryRunner();
+  await runner.connect();
+  let acquired = false;
+  try {
+    const rows: Array<{ acquired: boolean }> = await runner.query(
+      'SELECT pg_try_advisory_lock($1) AS acquired', [739_842_333],
+    );
+    acquired = rows[0]?.acquired === true;
+    if (!acquired) throw new AssessmentBusyError();
+    return await action();
+  } finally {
+    try {
+      if (acquired) await runner.query('SELECT pg_advisory_unlock($1)', [739_842_333]);
+    } finally {
+      await runner.release();
+    }
+  }
 }

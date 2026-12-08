@@ -14,10 +14,16 @@ export interface Machine {
   complianceScore: number;
   lastScanDate?: string;
   status: 'online' | 'offline' | 'unknown';
+  complianceSummary?: {
+    notEvaluated: number;
+    expectedRules: number | null;
+    basis: 'benchmark' | 'findings';
+  };
 }
 
 export interface Control {
   id: string;
+  vulnId?: string;
   stigId: string;
   title: string;
   severity: 'high' | 'medium' | 'low' | 'informational';
@@ -59,12 +65,29 @@ export interface MachineDetail extends Machine {
   platform?: PlatformInfo;
   pools?: AssetPoolRef[];
   findings: Finding[];
+  benchmarks?: { id: string; title: string; version: string }[];
+  missingControls?: Control[];
+  historicalFindings?: Finding[];
   summary: {
+    /** Stored findings (before de-duplication and scoping). */
     total: number;
     open: number;
     notAFinding: number;
     notApplicable: number;
+    /** A result exists but no verdict (scanner error/skipped, or never reviewed). */
     notReviewed: number;
+    /** Rules the applicable benchmark expects that have no result at all. */
+    notEvaluated: number;
+    /** Stored results for rules outside the applicable benchmark; not scored. */
+    outOfScope: number;
+    /** Rules in the applicable benchmark; null when none could be resolved. */
+    expectedRules: number | null;
+    /** Denominator of the score. */
+    scoredRules: number;
+    /** 'benchmark' = whole benchmark is the denominator; 'findings' = coverage unknown. */
+    scoreBasis: 'benchmark' | 'findings';
+    evidence: { inGuestScan: number; manual: number; azureControlPlane: number; other: number };
+    bySource: Record<string, number>;
     complianceScore: number;
   };
 }
@@ -78,6 +101,7 @@ export interface Scan {
   status: 'pending' | 'running' | 'completed' | 'failed';
   startedAt?: string;
   completedAt?: string;
+  errorMessage?: string;
   totalControls: number;
   openFindings: number;
   compliantControls: number;

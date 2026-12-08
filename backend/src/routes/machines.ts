@@ -4,26 +4,62 @@
  */
 
 import { Router } from 'express';
-import { ILike } from 'typeorm';
 import { AppDataSource, mockStore } from '../database/dataSource';
 import { MachineEntity } from '../models/Machine';
 import { FindingEntity } from '../models/Finding';
 import { ControlEntity } from '../models/Control';
 import { createError } from '../middleware/errorHandler';
 import { recordAudit } from '../auth';
-import { requirePermission, scopeByMachineParam } from '../middleware/authz';
+import { requirePermission, scopeByMachineParam, resolveRoles } from '../middleware/authz';
+import { permittedGlobally } from '../auth/can';
 import { parsePage, parsePageSize } from '../utils/paging';
 import { platformInfoOf } from '../utils/platform';
-import { poolsForMachine, upsertAndApplyManualAnswer } from '../services/manualAnswers';
+import { poolsForMachine, upsertAndApplyManualAnswer, isManualStatus, reconcileMachineAnswers, isMachineAnswer } from '../services/manualAnswers';
+import { answerTransaction, loadAnswerContext } from '../services/assessmentHierarchy';
+import { loadMachineCompliance, recomputeMachineCompliance } from '../services/machineCompliance';
+import { ComplianceBreakdown, summariseCompliance } from '../services/complianceScore';
+import { matchesMachineFilters } from '../services/machineFilters';
+import { z } from 'zod';
 
 const router = Router();
 const MOCK_MODE = () => process.env.MOCK_MODE === 'true';
+const filtersSchema = z.object({
+  belowScore: z.coerce.number().min(0).max(100).optional(),
+  findingStatus: z.enum(['open', 'not_evaluated']).optional(),
+  severity: z.enum(['high', 'medium', 'low']).optional(),
+  attention: z.enum(['unknown', 'offline']).optional(),
+});
+
+/**
+ * Per-machine summary. `total` is the number of stored findings; the status
+ * counts are the de-duplicated, in-scope results the score is computed from,
+ * with rules that have no result reported separately as `notEvaluated`.
+ */
+function summaryOf(storedFindings: number, b: ComplianceBreakdown) {
+  return {
+    total: storedFindings,
+    open: b.open,
+    notAFinding: b.notAFinding,
+    notApplicable: b.notApplicable,
+    notReviewed: b.notReviewed,
+    notEvaluated: b.notEvaluated,
+    outOfScope: b.outOfScope,
+    expectedRules: b.expectedRules,
+    scoredRules: b.scoredRules,
+    scoreBasis: b.basis,
+    evidence: b.evidence,
+    bySource: b.bySource,
+    complianceScore: b.score,
+  };
+}
 
 // GET /api/machines
 router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
-  const { page = 1, pageSize = 20, q, status, subscriptionId, resourceGroup } = req.query;
+  const { page = 1, pageSize = 20, q, status, subscriptionId, resourceGroup, tenantId } = req.query;
   const p = parsePage(page);
   const ps = parsePageSize(pageSize, 20, 100);
+  const parsed = filtersSchema.safeParse(req.query);
+  if (!parsed.success) return next(createError('Invalid inventory filters', 400, 'VALIDATION_ERROR'));
 
   if (MOCK_MODE()) {
     let machines = [...mockStore.machines];
@@ -39,6 +75,15 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
     if (status) machines = machines.filter((m: any) => m.status === status);
     if (subscriptionId) machines = machines.filter((m: any) => m.subscriptionId === subscriptionId);
     if (resourceGroup) machines = machines.filter((m: any) => m.resourceGroupName === resourceGroup);
+    if (tenantId) machines = machines.filter((m: any) => (m.tenantId || 'unknown') === tenantId);
+    machines = machines.map((machine) => {
+      const findings = mockStore.findings.filter((finding) => finding.machineId === machine.id);
+      const summary = summariseCompliance(findings.map((finding) => ({
+        ...finding, scopeKey: finding.controlId,
+      })), null);
+      return { ...machine, complianceScore: summary.score, complianceSummary: summary };
+    }).filter((machine) => matchesMachineFilters(machine, machine.complianceSummary,
+      mockStore.findings.filter((finding) => finding.machineId === machine.id), parsed.data));
 
     const total = machines.length;
     const data = machines.slice((p - 1) * ps, p * ps);
@@ -62,10 +107,18 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
       qb.andWhere('m.subscriptionId = :sub', { sub: subscriptionId });
     if (resourceGroup)
       qb.andWhere('m.resourceGroupName = :rg', { rg: resourceGroup });
-    const [data, total] = await qb
-      .skip((p - 1) * ps)
-      .take(ps)
-      .getManyAndCount();
+    if (tenantId) qb.andWhere("COALESCE(NULLIF(m.tenantId, ''), 'unknown') = :tenant", { tenant: tenantId });
+    const machines = await qb.getMany();
+    const details = await loadMachineCompliance(AppDataSource, machines);
+    const filtered = machines.filter((machine) => {
+      const detail = details.get(machine.id)!;
+      return matchesMachineFilters(machine, detail.breakdown, detail.findings, parsed.data);
+    });
+    const total = filtered.length;
+    const data = filtered.slice((p - 1) * ps, p * ps).map((machine) => ({
+      ...machine, complianceScore: details.get(machine.id)!.breakdown.score,
+      complianceSummary: details.get(machine.id)!.breakdown,
+    }));
     res.json({ data, total, page: p, pageSize: ps });
   } catch (err) {
     next(err);
@@ -85,34 +138,30 @@ router.get('/:id', requirePermission('dashboard:read'), async (req, res, next) =
         return { ...f, control };
       });
 
-    const open = findings.filter((f: any) => f.status === 'open').length;
-    const notAFinding = findings.filter((f: any) => f.status === 'not_a_finding').length;
-    const notApplicable = findings.filter((f: any) => f.status === 'not_applicable').length;
-    const notReviewed = findings.filter((f: any) => f.status === 'not_reviewed').length;
-    const denom = findings.length - notApplicable;
+    const breakdown = summariseCompliance(
+      findings.map((f: any) => ({ scopeKey: f.controlId, status: f.status, sourceType: f.sourceType })),
+      null,
+    );
 
     return res.json({
       ...machine,
+      complianceScore: breakdown.score,
       findings,
-      summary: {
-        total: findings.length,
-        open,
-        notAFinding,
-        notApplicable,
-        notReviewed,
-        complianceScore: denom > 0 ? Math.round((notAFinding / denom) * 100) : 0,
-      },
+      missingControls: [],
+      benchmarks: [],
+      historicalFindings: [],
+      summary: summaryOf(findings.length, breakdown),
     });
   }
 
   // ── Real DB-backed path ─────────────────────────────────────────────
   try {
     const machineRepo = AppDataSource.getRepository(MachineEntity);
-    const findingRepo = AppDataSource.getRepository(FindingEntity);
     const controlRepo = AppDataSource.getRepository(ControlEntity);
     const machine = await machineRepo.findOne({ where: { id: req.params.id } });
     if (!machine) return next(createError('Machine not found', 404, 'NOT_FOUND'));
-    const rawFindings = await findingRepo.find({ where: { machineId: machine.id } });
+    const details = (await loadMachineCompliance(AppDataSource, [machine])).get(machine.id)!;
+    const rawFindings = details.findings;
     const controlIds = Array.from(new Set(rawFindings.map((f) => f.controlId)));
     const controls = controlIds.length
       ? await controlRepo.findByIds(controlIds)
@@ -122,26 +171,19 @@ router.get('/:id', requirePermission('dashboard:read'), async (req, res, next) =
       ...f,
       control: controlById.get(f.controlId) ?? null,
     }));
-    const open = findings.filter((f) => f.status === 'open').length;
-    const notAFinding = findings.filter((f) => f.status === 'not_a_finding').length;
-    const notApplicable = findings.filter((f) => f.status === 'not_applicable').length;
-    const notReviewed = findings.filter((f) => f.status === 'not_reviewed').length;
-    const denom = findings.length - notApplicable;
+    const breakdown = details.breakdown;
     const platform = platformInfoOf(machine);
     const pools = await poolsForMachine(AppDataSource, machine);
     return res.json({
       ...machine,
+      complianceScore: breakdown.score,
       platform,
       pools: pools.map((p) => ({ id: p.id, name: p.name, role: p.role })),
       findings,
-      summary: {
-        total: findings.length,
-        open,
-        notAFinding,
-        notApplicable,
-        notReviewed,
-        complianceScore: denom > 0 ? Math.round((notAFinding / denom) * 100) : 0,
-      },
+      benchmarks: details.benchmarks,
+      missingControls: details.missingControls,
+      historicalFindings: details.historicalFindings,
+      summary: summaryOf(details.storedFindings, breakdown),
     });
   } catch (err) {
     next(err);
@@ -156,6 +198,9 @@ router.patch('/:machineId/findings/:findingId', requirePermission('findings:writ
   const applyTo: 'machine' | 'pool' | 'platform' =
     req.body?.applyTo === 'pool' || req.body?.applyTo === 'platform' ? req.body.applyTo : 'machine';
   const poolId: string | undefined = req.body?.poolId;
+  if (status !== undefined && !isManualStatus(status)) {
+    return next(createError('Invalid assessment status', 400, 'VALIDATION_ERROR'));
+  }
 
   if (MOCK_MODE()) {
     const finding = mockStore.findings.find(
@@ -177,12 +222,11 @@ router.patch('/:machineId/findings/:findingId', requirePermission('findings:writ
     // Update machine compliance score
     const machine = mockStore.machines.find((m: any) => m.id === req.params.machineId);
     if (machine) {
-      const machineFIndings = mockStore.findings.filter((f: any) => f.machineId === machine.id);
-      const applicable = machineFIndings.filter((f: any) => f.status !== 'not_applicable');
-      const passing = machineFIndings.filter((f: any) => f.status === 'not_a_finding');
-      machine.complianceScore = applicable.length
-        ? Math.round((passing.length / applicable.length) * 100)
-        : 0;
+      const machineFindings = mockStore.findings.filter((f: any) => f.machineId === machine.id);
+      machine.complianceScore = summariseCompliance(
+        machineFindings.map((f: any) => ({ scopeKey: f.controlId, status: f.status, sourceType: f.sourceType })),
+        null,
+      ).score;
     }
 
     await recordAudit(req, {
@@ -219,6 +263,12 @@ router.patch('/:machineId/findings/:findingId', requirePermission('findings:writ
     // Broader-scope authoring: write the answer once at pool/platform scope and
     // fan it out to every member (including this machine) via the service.
     if (applyTo !== 'machine') {
+      if (!req.principal || !permittedGlobally(await resolveRoles(req.principal), 'findings:write')) {
+        await recordAudit(req, {
+          action: 'assessment.inheritance.denied', entityType: 'finding', entityId: finding.id, result: 'Denied',
+        });
+        return next(createError('Shared inheritance requires global findings:write permission', 403, 'FORBIDDEN'));
+      }
       if (status === undefined) {
         return next(createError('status is required when applying to a pool or platform', 400, 'VALIDATION_ERROR'));
       }
@@ -228,12 +278,6 @@ router.patch('/:machineId/findings/:findingId', requirePermission('findings:writ
         scopeId = poolId;
       } else {
         scopeId = platformInfoOf(finding.machine ?? (await machineRepo.findOne({ where: { id: req.params.machineId } }))!).key;
-      }
-      // Clear any machine-scoped lock on this finding so the broader answer lands.
-      if (finding.manualAnswerScope === 'machine') {
-        finding.manualAnswerScope = null;
-        finding.manualAnswerScopeId = null;
-        await findingRepo.save(finding);
       }
       const result = await upsertAndApplyManualAnswer(AppDataSource, {
         scopeType: applyTo,
@@ -256,26 +300,22 @@ router.patch('/:machineId/findings/:findingId', requirePermission('findings:writ
       return res.json({ ...updated, appliedTo: applyTo, scopeId, applied: result.applied });
     }
 
-    if (status !== undefined) finding.status = status;
-    if (comments !== undefined) finding.comments = comments;
-    if (findingDetails !== undefined) finding.findingDetails = findingDetails;
-    // A direct edit is always machine-scoped and takes precedence over inheritance.
-    finding.manualAnswerScope = 'machine';
-    finding.manualAnswerScopeId = null;
-    if (status !== undefined) finding.sourceType = 'manual';
-    await findingRepo.save(finding);
-
-    // Recompute machine compliance score
-    const machine = await machineRepo.findOne({ where: { id: req.params.machineId } });
-    if (machine) {
-      const all = await findingRepo.find({ where: { machineId: machine.id } });
-      const applicable = all.filter((f) => f.status !== 'not_applicable');
-      const passing = all.filter((f) => f.status === 'not_a_finding');
-      machine.complianceScore = applicable.length
-        ? Math.round((passing.length / applicable.length) * 100)
-        : 0;
-      await machineRepo.save(machine);
-    }
+    const saved = await answerTransaction(AppDataSource, async (db) => {
+      const repo = db.getRepository(FindingEntity);
+      const current = await repo.findOneByOrFail({ id: finding.id, machineId: req.params.machineId });
+      if (status !== undefined) current.status = status;
+      if (comments !== undefined) current.comments = comments;
+      if (findingDetails !== undefined) current.findingDetails = findingDetails;
+      current.manualAnswerScope = 'machine';
+      current.manualAnswerScopeId = null;
+      current.inheritedAnswerBaseline = null;
+      current.sourceType = 'manual';
+      current.reviewedAt = new Date();
+      await repo.save(current);
+      const machine = await db.getRepository(MachineEntity).findOne({ where: { id: req.params.machineId } });
+      if (machine) await recomputeMachineCompliance(db, machine);
+      return current;
+    });
 
     await recordAudit(req, {
       action: 'finding.updated',
@@ -283,17 +323,49 @@ router.patch('/:machineId/findings/:findingId', requirePermission('findings:writ
       entityId: finding.id,
       before,
       after: {
-        status: finding.status,
-        comments: finding.comments,
-        findingDetails: finding.findingDetails,
+        status: saved.status,
+        comments: saved.comments,
+        findingDetails: saved.findingDetails,
       },
       result: 'Success',
     });
 
-    return res.json(finding);
+    return res.json(saved);
   } catch (err) {
     next(err);
   }
 });
+
+router.delete('/:machineId/findings/:findingId/manual-answer',
+  requirePermission('findings:write', scopeByMachineParam('machineId')), async (req, res, next) => {
+    try {
+      if (MOCK_MODE()) throw createError('Resuming inheritance requires database-backed mode', 503, 'DATABASE_REQUIRED');
+      const result = await answerTransaction(AppDataSource, async (db) => {
+        const repo = db.getRepository(FindingEntity);
+        const finding = await repo.findOneBy({ id: req.params.findingId, machineId: req.params.machineId });
+        if (!finding) throw createError('Finding not found', 404, 'NOT_FOUND');
+        if (!isMachineAnswer(finding)) throw createError('This finding has no machine exception', 409, 'NO_MACHINE_EXCEPTION');
+        const before = { status: finding.status, comments: finding.comments, findingDetails: finding.findingDetails };
+        finding.status = 'not_reviewed';
+        finding.comments = '';
+        finding.findingDetails = '';
+        finding.sourceType = 'resource-graph';
+        finding.manualAnswerScope = null;
+        finding.manualAnswerScopeId = null;
+        finding.inheritedAnswerBaseline = null;
+        finding.reviewedAt = null;
+        await repo.save(finding);
+        const machine = await db.getRepository(MachineEntity).findOneByOrFail({ id: req.params.machineId });
+        await reconcileMachineAnswers(db, machine, await loadAnswerContext(db), finding.controlId);
+        await recomputeMachineCompliance(db, machine);
+        return { before, finding: await repo.findOneByOrFail({ id: finding.id }) };
+      });
+      await recordAudit(req, {
+        action: 'finding.inheritance.resumed', entityType: 'finding', entityId: req.params.findingId,
+        before: result.before, after: result.finding, result: 'Success',
+      });
+      res.json(result.finding);
+    } catch (err) { next(err); }
+  });
 
 export default router;

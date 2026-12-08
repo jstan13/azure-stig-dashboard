@@ -25,6 +25,7 @@ import { ScanEntity } from '../models/Scan';
 import { ControlEntity } from '../models/Control';
 import { ComplianceHistoryEntity } from '../models/ComplianceHistory';
 import { shouldReplaceFinding } from './sourceFidelity';
+import { computeMachineCompliance } from '../services/machineCompliance';
 import { logger } from '../utils/logger';
 
 type FindingStatus = 'open' | 'not_a_finding' | 'not_applicable' | 'not_reviewed';
@@ -54,11 +55,11 @@ export async function parseScapResults(
   machine: MachineEntity,
   scan: ScanEntity,
   dataSource: DataSource,
+  options: { stigVersionId: string; arfBlobUrl: string },
 ): Promise<void> {
   const ruleResults = await extractRuleResults(arfXml);
   if (!ruleResults.length) {
-    logger.warn(`[ScapParser] No rule-results found in ARF for ${machine.name}`);
-    return;
+    throw new Error(`OpenSCAP ARF contains no rule results for ${machine.name}`);
   }
 
   logger.info(`[ScapParser] Processing ${ruleResults.length} rule results for ${machine.name}`);
@@ -67,6 +68,8 @@ export async function parseScapResults(
   const controlRepo = dataSource.getRepository(ControlEntity);
 
   let open = 0, naFinding = 0, notApplicable = 0, notReviewed = 0;
+  const processed = new Set<string>();
+  const catOpen = { high: 0, medium: 0, low: 0 };
 
   for (const rr of ruleResults) {
     // ruleId format: xccdf_mil.disa.stig_rule_SV-257809r925315_rule
@@ -75,22 +78,29 @@ export async function parseScapResults(
     if (!vulnId) continue;
 
     // Find the control by vulnId
-    const control = await controlRepo.findOne({ where: { vulnId } });
+    const control = await controlRepo.findOne({ where: { vulnId, stigVersionId: options.stigVersionId } });
     if (!control) continue;
+    if (processed.has(control.id)) throw new Error(`Duplicate SCAP rule result for ${control.vulnId}`);
+    processed.add(control.id);
 
     await upsertFinding(findingRepo, {
       machineId:      machine.id,
       controlId:      control.id,
-      scanId:         scan.id,
       status:         rr.result,
       severity:       rr.severity ?? control.severity ?? 'medium',
       findingDetails: rr.checkOutput ?? '',
       comments:       rr.message ?? '',
       sourceType:     'openscap',
+      evidence:       { arfBlobUrl: options.arfBlobUrl, stigVersionId: options.stigVersionId, scanId: scan.id },
     });
 
     switch (rr.result) {
-      case 'open':           open++;           break;
+      case 'open':
+        open++;
+        if (control.severity === 'high') catOpen.high++;
+        else if (control.severity === 'medium') catOpen.medium++;
+        else catOpen.low++;
+        break;
       case 'not_a_finding':  naFinding++;      break;
       case 'not_applicable': notApplicable++;  break;
       case 'not_reviewed':   notReviewed++;    break;
@@ -98,14 +108,18 @@ export async function parseScapResults(
   }
 
   // Write compliance history snapshot
-  const totalControls = ruleResults.length;
-  const score = totalControls > 0
-    ? Math.round(((naFinding + notApplicable) / totalControls) * 1000) / 10
-    : 0;
+  // Same definition as the machine score: N/A is excluded, never counted as a pass.
+  if (!processed.size) throw new Error(`No SCAP results match STIG version ${options.stigVersionId}`);
+  scan.totalControls = processed.size;
+  scan.openFindings = open;
+  scan.compliantControls = naFinding;
+  const breakdown = await computeMachineCompliance(dataSource, machine);
+  const totalControls = breakdown.expectedRules ?? processed.size;
+  const score = breakdown.score;
 
   await recordComplianceSnapshot(dataSource, machine.id, scan.id, {
     score, totalControls, openFindings: open,
-    catIOpen: 0, catIIOpen: 0, catIIIOpen: 0,
+    catIOpen: catOpen.high, catIIOpen: catOpen.medium, catIIIOpen: catOpen.low,
     resolved: naFinding, notApplicable, notReviewed,
   });
 
@@ -173,9 +187,10 @@ function extractVulnId(ruleId: string): string | null {
 async function upsertFinding(
   repo: Repository<FindingEntity>,
   data: {
-    machineId: string; controlId: string; scanId: string;
+    machineId: string; controlId: string;
     status: FindingStatus; severity: string;
     findingDetails: string; comments: string; sourceType: string;
+    evidence: Record<string, string>;
   },
 ): Promise<void> {
   const existing = await repo.findOne({
@@ -189,14 +204,14 @@ async function upsertFinding(
     }
     Object.assign(existing, {
       status:         data.status,
+      evidence:       data.evidence,
       findingDetails: data.findingDetails,
       comments:       data.comments,
       sourceType:     data.sourceType,
-      scanId:         data.scanId,
     });
     await repo.save(existing);
   } else {
-    const f = repo.create(data as any);
+    const f = repo.create(data);
     await repo.save(f);
   }
 }

@@ -41,6 +41,7 @@ await createTar(
     cwd: join(deployDir, 'node_modules'),
     file: join(deployDir, 'node_modules.tar.gz'),
     gzip: true,
+    strict: true,
   },
   ['.'],
 );

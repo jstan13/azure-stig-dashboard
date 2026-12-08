@@ -6,6 +6,7 @@
 import axios from 'axios';
 import { z } from 'zod';
 import { logger } from '../utils/logger';
+import { compareStigVersions } from './releaseValidation';
 
 const CATALOG_URL = 'https://www.cyber.mil/webruntime/api/apex/execute?language=en-US&asGuest=true&htmlEncode=false';
 const CATALOG_REQUEST = {
@@ -84,7 +85,8 @@ export function parseCatalogResponse(data: unknown): CatalogEntry[] {
       .trim()
       .toLowerCase();
     const current = latestByProduct.get(product);
-    if (!current || entry.releaseDate > current.releaseDate) {
+    if (!current || compareStigVersions(entry.version, current.version) > 0 ||
+        (entry.version === current.version && entry.releaseDate > current.releaseDate)) {
       latestByProduct.set(product, entry);
     }
   }

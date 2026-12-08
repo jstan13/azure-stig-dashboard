@@ -8,7 +8,7 @@
  * rather than calling DISA.
  */
 
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import axios from 'axios';
 import crypto from 'crypto';
 import { unzipSync } from 'fflate';
@@ -22,6 +22,8 @@ import {
   CatalogEntry, fetchStigCatalog, filterCatalog, normaliseVersionString,
 } from './stigCatalog';
 import { rebuildControlMappings } from '../data/controlMappingSeeder';
+import { POWERSTIG_MODULE_VERSION } from '../scanning/powerStigSupport';
+import { compareStigVersions, isCompatibleBenchmarkIdentity, validateRelease } from './releaseValidation';
 import { logger } from '../utils/logger';
 
 export interface ImportOptions {
@@ -35,6 +37,9 @@ export interface ImportOptions {
   dataSource?: DataSource;
   /** Require the downloaded archive to match the package that was staged and reviewed. */
   expectedHash?: string;
+  expectedBenchmarkId?: string;
+  expectedVersion?: string;
+  replacesBenchmarkId?: string;
 }
 
 export interface ImportResult {
@@ -47,7 +52,7 @@ export interface ImportResult {
   error?: string;
 }
 
-const POWERSTIG_PACKAGE_VERSION = '4.30.0';
+const POWERSTIG_PACKAGE_VERSION = POWERSTIG_MODULE_VERSION;
 const DEFAULT_POWERSTIG_PACKAGE_URL =
   `https://www.powershellgallery.com/api/v2/package/PowerSTIG/${POWERSTIG_PACKAGE_VERSION}`;
 const POWERSTIG_SERVER_2022_MS_XCCDF =
@@ -73,7 +78,7 @@ export async function importPowerStigServer2022MemberServer(
     );
   }
 
-  const parsed = parseXccdf(Buffer.from(xccdf).toString('utf-8'));
+  const parsed = parseXccdf(Buffer.from(xccdf).toString('utf-8'), { strict: true });
   if (parsed.benchmarkId !== 'MS_Windows_Server_2022_MS_STIG' || parsed.version !== 'V2R8') {
     throw new Error(`Unexpected embedded PowerSTIG benchmark ${parsed.benchmarkId} ${parsed.version}`);
   }
@@ -136,7 +141,7 @@ export async function importCatalogEntry(
   const ds = options.dataSource;
 
   // Check if already installed
-  if (ds) {
+  if (ds && !options.expectedHash && !options.expectedBenchmarkId && !options.expectedVersion) {
     const benchmarkRepo = ds.getRepository(StigBenchmarkEntity);
     const existing = await benchmarkRepo.findOne({
       where: { title: entry.title },
@@ -169,7 +174,11 @@ export async function importCatalogEntry(
       `Staged package hash changed: expected ${options.expectedHash}, received ${sha256}`,
     );
   }
-  const parsed = parseXccdf(xccdfXml);
+  const parsed = parseXccdf(xccdfXml, { strict: true });
+  validateRelease(parsed, {
+    benchmarkId: options.expectedBenchmarkId,
+    version: options.expectedVersion || version,
+  });
 
   if (!ds) {
     // Dry run
@@ -183,33 +192,61 @@ export async function importCatalogEntry(
     };
   }
 
-  return persistParsedBenchmark(parsed, sha256, filename, ds, entry.downloadUrl);
+  return persistParsedBenchmark(parsed, sha256, filename, ds, entry.downloadUrl, options.replacesBenchmarkId);
 }
 
-async function persistParsedBenchmark(
+async function persistRelease(
   parsed: ParsedBenchmark,
   sha256: string,
   filename: string,
-  ds: DataSource,
+  manager: EntityManager,
   sourceUrl?: string,
-): Promise<ImportResult> {
-  const benchmarkRepo = ds.getRepository(StigBenchmarkEntity);
-  const versionRepo = ds.getRepository(StigVersionEntity);
-  const controlRepo = ds.getRepository(ControlEntity);
-  const auditRepo = ds.getRepository(AuditLogEntity);
+  replacesBenchmarkId?: string,
+): Promise<{ versionId: string; result: ImportResult }> {
+  const benchmarkRepo = manager.getRepository(StigBenchmarkEntity);
+  const versionRepo = manager.getRepository(StigVersionEntity);
+  const controlRepo = manager.getRepository(ControlEntity);
+  const auditRepo = manager.getRepository(AuditLogEntity);
+
+  let replaced = replacesBenchmarkId
+    ? await benchmarkRepo.findOne({ where: { id: replacesBenchmarkId } })
+    : null;
+  if (replacesBenchmarkId && !replaced) throw new Error('Replaced benchmark no longer exists');
+  const identities = [...new Set([parsed.benchmarkId, ...(replaced ? [replaced.benchmarkId] : [])])].sort();
+  for (const identity of identities) {
+    await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`stig:${identity}`]);
+  }
+  if (replaced) {
+    replaced = await benchmarkRepo.findOne({ where: { id: replaced.id } });
+    if (!replaced || !isCompatibleBenchmarkIdentity(replaced, parsed)) {
+      throw new Error('Replacement is not the same verified Windows benchmark family');
+    }
+    if (replaced.latestInstalledVersion && compareStigVersions(parsed.version, replaced.latestInstalledVersion) <= 0) {
+      throw new Error('Benchmark identity replacement must be a newer release');
+    }
+  }
 
   // Upsert benchmark
   let benchmark = await benchmarkRepo.findOne({ where: { benchmarkId: parsed.benchmarkId } });
+  if (benchmark?.latestInstalledVersion &&
+    compareStigVersions(parsed.version, benchmark.latestInstalledVersion) < 0) {
+    throw new Error(`Refusing STIG downgrade from ${benchmark.latestInstalledVersion} to ${parsed.version}`);
+  }
   if (!benchmark) {
     benchmark = benchmarkRepo.create({
       benchmarkId: parsed.benchmarkId,
       title: parsed.title,
       lastContentUpdate: new Date(),
+      active: true,
+      category: replaced?.category,
+      platform: replaced?.platform,
     });
   }
   benchmark.title = parsed.title;
   benchmark.latestInstalledVersion = parsed.version;
-  benchmark.latestAvailableVersion = parsed.version;
+  if (!benchmark.latestAvailableVersion || compareStigVersions(parsed.version, benchmark.latestAvailableVersion) >= 0) {
+    benchmark.latestAvailableVersion = parsed.version;
+  }
   if (sourceUrl) benchmark.sourceUrl = sourceUrl;
   benchmark.lastContentUpdate = new Date();
   await benchmarkRepo.save(benchmark);
@@ -230,6 +267,10 @@ async function persistParsedBenchmark(
     });
   } else {
     versionRecord.status = 'parsing';
+    versionRecord.sourceHash = sha256;
+    versionRecord.sourceFilename = filename;
+    versionRecord.releaseInfo = parsed.releaseInfo;
+    versionRecord.benchmarkDate = parsed.benchmarkDate;
   }
   await versionRepo.save(versionRecord);
 
@@ -291,6 +332,14 @@ async function persistParsedBenchmark(
       await versionRepo.save(v);
     }
   }
+  if (replaced && replaced.id !== benchmark.id) {
+    replaced.active = false;
+    await benchmarkRepo.save(replaced);
+    for (const old of await versionRepo.find({ where: { benchmarkId: replaced.id, status: 'active' } })) {
+      old.status = 'superseded';
+      await versionRepo.save(old);
+    }
+  }
 
   // Audit log
   await auditRepo.save(
@@ -304,31 +353,51 @@ async function persistParsedBenchmark(
         controlsImported: imported,
         controlsUpdated: updated,
         totalControls: parsed.controls.length,
+        replacesBenchmarkId: replaced?.id,
       },
-    } as any),
+    }),
   );
 
-  logger.info(`[STIGImporter] "${parsed.title}" ${parsed.version}: ${imported} new, ${updated} updated controls`);
+  return {
+    versionId: versionRecord.id,
+    result: {
+      benchmarkId: parsed.benchmarkId,
+      title: parsed.title,
+      version: parsed.version,
+      controlsImported: imported,
+      controlsUpdated: updated,
+      skipped: false,
+    },
+  };
+}
+
+async function persistParsedBenchmark(
+  parsed: ParsedBenchmark,
+  sha256: string,
+  filename: string,
+  ds: DataSource,
+  sourceUrl?: string,
+  replacesBenchmarkId?: string,
+): Promise<ImportResult> {
+  validateRelease(parsed);
+  const committed = await ds.transaction((manager) =>
+    persistRelease(parsed, sha256, filename, manager, sourceUrl, replacesBenchmarkId),
+  );
+
+  logger.info(`[STIGImporter] "${parsed.title}" ${parsed.version}: ${committed.result.controlsImported} new, ${committed.result.controlsUpdated} updated controls`);
 
   // Build out Azure Policy / Defender control mappings for the freshly imported
   // version: direct mappings from the curated file + per-control columns, then
   // transitive expansion across shared NIST 800-53 controls (CCI-derived).
   try {
-    const coverage = await rebuildControlMappings(ds, versionRecord.id);
+    const coverage = await rebuildControlMappings(ds, committed.versionId);
     logger.info(
       `[STIGImporter] Control mappings for "${parsed.title}" ${parsed.version}: ` +
-        `${coverage.controlsMapped}/${coverage.controlsTotal} controls (${coverage.coveragePercent}%)`,
+      `${coverage.controlsMapped}/${coverage.controlsTotal} controls (${coverage.coveragePercent}%)`,
     );
   } catch (mapErr: any) {
     logger.warn(`[STIGImporter] Control mapping build-out failed: ${mapErr?.message}`);
   }
 
-  return {
-    benchmarkId: parsed.benchmarkId,
-    title: parsed.title,
-    version: parsed.version,
-    controlsImported: imported,
-    controlsUpdated: updated,
-    skipped: false,
-  };
+  return committed.result;
 }

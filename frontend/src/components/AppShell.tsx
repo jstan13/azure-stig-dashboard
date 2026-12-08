@@ -32,7 +32,10 @@ const NAV: NavGroup[] = [
       { key: 'explorer',  label: 'Cloud Explorer',   icon: 'AzureLogo',        path: '/explorer' },
       { key: 'inventory', label: 'Machine Inventory',icon: 'ServerEnviroment', path: '/inventory' },
       { key: 'groups',    label: 'Resource Groups',  icon: 'Group',            path: '/groups/all' },
-      { key: 'pools',     label: 'Asset Pools',      icon: 'BranchMerge',      path: '/pools' },
+      { key: 'pools',     label: 'Assessment Hierarchy', icon: 'BranchMerge',  path: '/pools' },
+      ...(RUNTIME_CONFIG.CKLB_WORKSPACE_ENABLED
+        ? [{ key: 'checklists', label: 'Cross-checklist Assessment', icon: 'Edit', path: '/checklists' }]
+        : []),
     ],
   },
   {

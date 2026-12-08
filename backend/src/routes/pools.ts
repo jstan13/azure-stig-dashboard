@@ -24,27 +24,59 @@
  */
 import { Router } from 'express';
 import { In } from 'typeorm';
+import { z } from 'zod';
 import { AppDataSource } from '../database/dataSource';
 import { AssetPoolEntity } from '../models/AssetPool';
 import { AssetPoolMemberEntity } from '../models/AssetPoolMember';
 import { ManualAnswerEntity } from '../models/ManualAnswer';
 import { MachineEntity } from '../models/Machine';
-import { FindingEntity } from '../models/Finding';
 import { requirePermission } from '../middleware/authz';
 import { recordAudit } from '../auth';
 import { createError } from '../middleware/errorHandler';
 import {
   machineIdsForScope, upsertAndApplyManualAnswer, revertManualAnswer, isManualStatus,
+  reconcileAllAnswers, saveSharedAnswer,
 } from '../services/manualAnswers';
+import { answerTransaction, poolPath, validatePoolParent } from '../services/assessmentHierarchy';
+import { previewSharedAssessment } from '../services/assessmentPreview';
 import { platformOf, platformLabel } from '../utils/platform';
+import { floorAverage } from '../services/complianceScore';
+import { loadMachineCompliance } from '../services/machineCompliance';
 
 const router = Router();
 
 const MOCK = () => process.env.MOCK_MODE === 'true';
+const globalScope = async () => [];
+const poolSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  description: z.string().max(10000).nullable().optional(),
+  role: z.string().max(200).nullable().optional(),
+  parentId: z.uuid().nullable().optional(),
+  selectionMode: z.enum(['explicit', 'tag']).optional(),
+  tagRule: z.record(z.string().min(1), z.string().min(1)).nullable().optional(),
+  machineIds: z.array(z.uuid()).max(10000).optional(),
+});
+const answerSchema = z.object({
+  controlId: z.string().min(1).max(1000),
+  status: z.enum(['open', 'not_a_finding', 'not_applicable', 'not_reviewed']),
+  comments: z.string().max(100000),
+  findingDetails: z.string().trim().min(1, 'Assessment evidence is required').max(100000),
+});
+
+router.param('id', (_req, _res, next, value: string) => {
+  if (!z.uuid().safeParse(value).success) return next(createError('Invalid scope id', 400, 'VALIDATION_ERROR'));
+  next();
+});
+
+function parseInput<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (!result.success) throw createError(result.error.issues.map((i) => i.message).join('; '), 400, 'VALIDATION_ERROR');
+  return result.data;
+}
 
 function ensureDb(): void {
   if (MOCK() || !AppDataSource.isInitialized) {
-    throw createError('Asset pool endpoints are unavailable in mock mode', 503, 'MOCK_MODE');
+    throw createError('Assessment hierarchy requires database-backed mode; it is unavailable in demo mode or before database initialization', 503, 'DATABASE_REQUIRED');
   }
 }
 
@@ -52,50 +84,47 @@ interface PoolRollup {
   total: number; open: number;
   catIOpen: number; catIIOpen: number; catIIIOpen: number;
   notAFinding: number; notApplicable: number; notReviewed: number;
+  notEvaluated: number;
 }
 
 function emptyRollup(): PoolRollup {
   return {
     total: 0, open: 0, catIOpen: 0, catIIOpen: 0, catIIIOpen: 0,
     notAFinding: 0, notApplicable: 0, notReviewed: 0,
+    notEvaluated: 0,
   };
 }
 
 /** Tally member findings into a CAT I/II/III severity rollup. */
-async function rollupForMachineIds(machineIds: string[]): Promise<PoolRollup> {
+async function poolCompliance(machines: MachineEntity[]) {
   const r = emptyRollup();
-  if (!machineIds.length) return r;
-  const findings = await AppDataSource.getRepository(FindingEntity).find({
-    where: { machineId: In(machineIds) },
-    select: ['status', 'severity'],
-  });
-  for (const f of findings) {
-    r.total++;
-    if (f.status === 'open') {
-      r.open++;
+  const details = await loadMachineCompliance(AppDataSource, machines);
+  for (const detail of details.values()) {
+    const b = detail.breakdown;
+    r.total += b.expectedRules ?? detail.findings.length;
+    r.open += b.open;
+    r.notAFinding += b.notAFinding;
+    r.notApplicable += b.notApplicable;
+    r.notReviewed += b.notReviewed;
+    r.notEvaluated += b.notEvaluated;
+    for (const f of detail.findings) {
+      if (f.status !== 'open') continue;
       if (f.severity === 'high') r.catIOpen++;
       else if (f.severity === 'medium') r.catIIOpen++;
       else r.catIIIOpen++;
-    } else if (f.status === 'not_a_finding') {
-      r.notAFinding++;
-    } else if (f.status === 'not_applicable') {
-      r.notApplicable++;
-    } else {
-      r.notReviewed++;
     }
   }
-  return r;
-}
-
-function avgScore(machines: Pick<MachineEntity, 'complianceScore'>[]): number {
-  if (!machines.length) return 0;
-  return Math.round(machines.reduce((s, m) => s + (m.complianceScore || 0), 0) / machines.length);
+  return {
+    rollup: r,
+    avgScore: floorAverage([...details.values()].map((detail) => detail.breakdown.score)),
+    details,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Platforms (literal path declared before /:id so it wins)
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/platforms', requirePermission('dashboard:read'), async (_req, res, next) => {
+router.get('/platforms', requirePermission('dashboard:read', globalScope), async (_req, res, next) => {
   try {
     ensureDb();
     const machines = await AppDataSource.getRepository(MachineEntity).find({ where: { isActive: true } });
@@ -117,7 +146,7 @@ router.get('/platforms', requirePermission('dashboard:read'), async (_req, res, 
   } catch (err) { next(err); }
 });
 
-router.get('/platforms/:platform/answers', requirePermission('dashboard:read'), async (req, res, next) => {
+router.get('/platforms/:platform/answers', requirePermission('dashboard:read', globalScope), async (req, res, next) => {
   try {
     ensureDb();
     const rows = await AppDataSource.getRepository(ManualAnswerEntity).find({
@@ -127,7 +156,7 @@ router.get('/platforms/:platform/answers', requirePermission('dashboard:read'), 
   } catch (err) { next(err); }
 });
 
-router.put('/platforms/:platform/answers/:controlId', requirePermission('findings:write'), async (req, res, next) => {
+router.put('/platforms/:platform/answers/:controlId', requirePermission('findings:write', globalScope), async (req, res, next) => {
   try {
     ensureDb();
     const { status, comments, findingDetails } = req.body ?? {};
@@ -154,7 +183,7 @@ router.put('/platforms/:platform/answers/:controlId', requirePermission('finding
   } catch (err) { next(err); }
 });
 
-router.delete('/platforms/:platform/answers/:controlId', requirePermission('findings:write'), async (req, res, next) => {
+router.delete('/platforms/:platform/answers/:controlId', requirePermission('findings:write', globalScope), async (req, res, next) => {
   try {
     ensureDb();
     const reverted = await revertManualAnswer(AppDataSource, 'platform', req.params.platform, req.params.controlId);
@@ -172,7 +201,7 @@ router.delete('/platforms/:platform/answers/:controlId', requirePermission('find
 // ─────────────────────────────────────────────────────────────────────────────
 // Pools
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/', requirePermission('dashboard:read'), async (_req, res, next) => {
+router.get('/', requirePermission('dashboard:read', globalScope), async (_req, res, next) => {
   try {
     ensureDb();
     const pools = await AppDataSource.getRepository(AssetPoolEntity).find({ where: { status: 'active' } });
@@ -182,15 +211,17 @@ router.get('/', requirePermission('dashboard:read'), async (_req, res, next) => 
     const data = await Promise.all(pools.map(async (p) => {
       const machineIds = await machineIdsForScope(AppDataSource, 'pool', p.id);
       const machines = machineIds.length
-        ? await machineRepo.find({ where: { id: In(machineIds) }, select: ['complianceScore'] })
+        ? await machineRepo.find({ where: { id: In(machineIds) } })
         : [];
+      const compliance = await poolCompliance(machines);
       return {
         ...p,
+        path: poolPath(pools, p.id).map((node) => node.name).join(' > '),
         memberCount: machineIds.length,
         explicitMemberCount: await memberRepo.count({ where: { poolId: p.id } }),
         answerCount: await answerRepo.count({ where: { scopeType: 'pool', scopeId: p.id } }),
-        avgScore: avgScore(machines),
-        rollup: await rollupForMachineIds(machineIds),
+        avgScore: compliance.avgScore,
+        rollup: compliance.rollup,
       };
     }));
     res.json({ data });
@@ -200,27 +231,27 @@ router.get('/', requirePermission('dashboard:read'), async (_req, res, next) => 
 router.post('/', requirePermission('collection:manage'), async (req, res, next) => {
   try {
     ensureDb();
-    const { name, description, role, selectionMode, tagRule, machineIds } = req.body ?? {};
-    if (!name || typeof name !== 'string') {
-      return next(createError('name is required', 400, 'VALIDATION_ERROR'));
-    }
-    const mode = selectionMode === 'tag' ? 'tag' : 'explicit';
-    const repo = AppDataSource.getRepository(AssetPoolEntity);
-    const pool = await repo.save(repo.create({
-      name,
-      description: description ?? null,
-      role: role ?? null,
-      selectionMode: mode,
-      tagRule: mode === 'tag' ? (tagRule ?? null) : null,
-      createdBy: req.principal?.objectId ?? null,
-    }));
-
-    if (Array.isArray(machineIds) && machineIds.length) {
-      const memberRepo = AppDataSource.getRepository(AssetPoolMemberEntity);
-      for (const machineId of machineIds as string[]) {
+    const input = parseInput(poolSchema, req.body);
+    const pool = await answerTransaction(AppDataSource, async (db) => {
+      const repo = db.getRepository(AssetPoolEntity);
+      validatePoolParent(await repo.find(), '', input.parentId ?? null);
+      if (input.selectionMode === 'tag' && !Object.keys(input.tagRule ?? {}).length) {
+        throw createError('Tag membership requires a nonempty tag rule', 400, 'VALIDATION_ERROR');
+      }
+      const { machineIds = [], ...fields } = input;
+      const pool = await repo.save(repo.create({
+        ...fields, parentId: input.parentId ?? null, createdBy: req.principal?.objectId ?? null,
+      }));
+      const memberRepo = db.getRepository(AssetPoolMemberEntity);
+      for (const machineId of new Set(machineIds)) {
+        if (!await db.getRepository(MachineEntity).existsBy({ id: machineId })) {
+          throw createError('Member machine not found', 404, 'NOT_FOUND');
+        }
         await memberRepo.save(memberRepo.create({ poolId: pool.id, machineId, addedBy: req.principal?.objectId ?? null }));
       }
-    }
+      await reconcileAllAnswers(db);
+      return pool;
+    });
 
     await recordAudit(req, {
       action: 'pool.created', entityType: 'asset_pool', entityId: pool.id,
@@ -230,7 +261,7 @@ router.post('/', requirePermission('collection:manage'), async (req, res, next) 
   } catch (err) { next(err); }
 });
 
-router.get('/:id', requirePermission('dashboard:read'), async (req, res, next) => {
+router.get('/:id', requirePermission('dashboard:read', globalScope), async (req, res, next) => {
   try {
     ensureDb();
     const pool = await AppDataSource.getRepository(AssetPoolEntity).findOne({ where: { id: req.params.id } });
@@ -241,15 +272,21 @@ router.get('/:id', requirePermission('dashboard:read'), async (req, res, next) =
       : [];
     const explicit = await AppDataSource.getRepository(AssetPoolMemberEntity).find({ where: { poolId: pool.id } });
     const explicitIds = new Set(explicit.map((e) => e.machineId));
+    const compliance = await poolCompliance(machines);
     res.json({
       ...pool,
-      avgScore: avgScore(machines),
-      rollup: await rollupForMachineIds(machineIds),
+      path: poolPath(await AppDataSource.getRepository(AssetPoolEntity).find(), pool.id).map((p) => p.name).join(' > '),
+      memberCount: machines.length,
+      answerCount: await AppDataSource.getRepository(ManualAnswerEntity).count({ where: { scopeType: 'pool', scopeId: pool.id } }),
+      avgScore: compliance.avgScore,
+      rollup: compliance.rollup,
       members: machines.map((m) => ({
         id: m.id, name: m.name, osType: m.osType, osVersion: m.osVersion,
         resourceGroupName: m.resourceGroupName, isArcConnected: m.isArcConnected,
-        complianceScore: m.complianceScore,
-        membership: explicitIds.has(m.id) ? 'explicit' : 'tag',
+        complianceScore: compliance.details.get(m.id)!.breakdown.score,
+        membership: explicitIds.has(m.id) ? 'explicit'
+          : pool.selectionMode === 'tag' && Object.entries(pool.tagRule ?? {}).every(([k, v]) => m.tags?.[k] === v)
+            ? 'tag' : 'descendant',
       })),
     });
   } catch (err) { next(err); }
@@ -258,17 +295,27 @@ router.get('/:id', requirePermission('dashboard:read'), async (req, res, next) =
 router.patch('/:id', requirePermission('collection:manage'), async (req, res, next) => {
   try {
     ensureDb();
-    const repo = AppDataSource.getRepository(AssetPoolEntity);
-    const pool = await repo.findOne({ where: { id: req.params.id } });
-    if (!pool) return next(createError('Pool not found', 404, 'NOT_FOUND'));
-    const { name, description, role, selectionMode, tagRule, status } = req.body ?? {};
-    if (name !== undefined) pool.name = name;
-    if (description !== undefined) pool.description = description;
-    if (role !== undefined) pool.role = role;
-    if (selectionMode === 'tag' || selectionMode === 'explicit') pool.selectionMode = selectionMode;
-    if (tagRule !== undefined) pool.tagRule = tagRule;
-    if (status === 'active' || status === 'archived') pool.status = status;
-    await repo.save(pool);
+    const input = parseInput(poolSchema.omit({ machineIds: true }).partial().extend({
+      status: z.enum(['active', 'archived']).optional(),
+    }), req.body);
+    const pool = await answerTransaction(AppDataSource, async (db) => {
+      const repo = db.getRepository(AssetPoolEntity);
+      const pool = await repo.findOne({ where: { id: req.params.id } });
+      if (!pool) throw createError('Pool not found', 404, 'NOT_FOUND');
+      const pools = await repo.find();
+      if (input.parentId !== undefined) validatePoolParent(pools, pool.id, input.parentId);
+      if (input.status === 'archived' && pools.some((p) => p.parentId === pool.id && p.status === 'active')) {
+        throw createError('Move or archive child scopes first', 409, 'HIERARCHY_CHILDREN');
+      }
+      Object.assign(pool, input);
+      validatePoolParent(pools, pool.id, pool.parentId);
+      if (pool.selectionMode === 'tag' && !Object.keys(pool.tagRule ?? {}).length) {
+        throw createError('Tag membership requires a nonempty tag rule', 400, 'VALIDATION_ERROR');
+      }
+      await repo.save(pool);
+      await reconcileAllAnswers(db);
+      return pool;
+    });
     await recordAudit(req, {
       action: 'pool.updated', entityType: 'asset_pool', entityId: pool.id,
       after: { name: pool.name, status: pool.status }, result: 'Success',
@@ -280,11 +327,18 @@ router.patch('/:id', requirePermission('collection:manage'), async (req, res, ne
 router.delete('/:id', requirePermission('collection:manage'), async (req, res, next) => {
   try {
     ensureDb();
-    const repo = AppDataSource.getRepository(AssetPoolEntity);
-    const pool = await repo.findOne({ where: { id: req.params.id } });
-    if (!pool) return next(createError('Pool not found', 404, 'NOT_FOUND'));
-    pool.status = 'archived';
-    await repo.save(pool);
+    const pool = await answerTransaction(AppDataSource, async (db) => {
+      const repo = db.getRepository(AssetPoolEntity);
+      const pool = await repo.findOne({ where: { id: req.params.id } });
+      if (!pool) throw createError('Pool not found', 404, 'NOT_FOUND');
+      if (await repo.existsBy({ parentId: pool.id, status: 'active' })) {
+        throw createError('Move or archive child scopes first', 409, 'HIERARCHY_CHILDREN');
+      }
+      pool.status = 'archived';
+      await repo.save(pool);
+      await reconcileAllAnswers(db);
+      return pool;
+    });
     await recordAudit(req, {
       action: 'pool.archived', entityType: 'asset_pool', entityId: pool.id,
       after: { name: pool.name }, result: 'Success',
@@ -296,20 +350,25 @@ router.delete('/:id', requirePermission('collection:manage'), async (req, res, n
 router.post('/:id/members', requirePermission('collection:manage'), async (req, res, next) => {
   try {
     ensureDb();
-    const pool = await AppDataSource.getRepository(AssetPoolEntity).findOne({ where: { id: req.params.id } });
-    if (!pool) return next(createError('Pool not found', 404, 'NOT_FOUND'));
-    const machineIds: string[] = Array.isArray(req.body?.machineIds) ? req.body.machineIds : [];
-    if (!machineIds.length) return next(createError('machineIds[] is required', 400, 'VALIDATION_ERROR'));
-    const memberRepo = AppDataSource.getRepository(AssetPoolMemberEntity);
-    let added = 0;
-    for (const machineId of machineIds) {
-      const exists = await memberRepo.findOne({ where: { poolId: pool.id, machineId } });
-      if (exists) continue;
-      await memberRepo.save(memberRepo.create({ poolId: pool.id, machineId, addedBy: req.principal?.objectId ?? null }));
-      added += 1;
-    }
+    const { machineIds } = parseInput(z.object({ machineIds: z.array(z.uuid()).min(1).max(10000) }), req.body);
+    const added = await answerTransaction(AppDataSource, async (db) => {
+      const pool = await db.getRepository(AssetPoolEntity).findOne({ where: { id: req.params.id, status: 'active' } });
+      if (!pool) throw createError('Active pool not found', 404, 'NOT_FOUND');
+      const memberRepo = db.getRepository(AssetPoolMemberEntity);
+      let added = 0;
+      for (const machineId of new Set(machineIds)) {
+        if (!await db.getRepository(MachineEntity).existsBy({ id: machineId })) {
+          throw createError('Member machine not found', 404, 'NOT_FOUND');
+        }
+        if (await memberRepo.existsBy({ poolId: pool.id, machineId })) continue;
+        await memberRepo.save(memberRepo.create({ poolId: pool.id, machineId, addedBy: req.principal?.objectId ?? null }));
+        added++;
+      }
+      await reconcileAllAnswers(db);
+      return added;
+    });
     await recordAudit(req, {
-      action: 'pool.members.added', entityType: 'asset_pool', entityId: pool.id,
+      action: 'pool.members.added', entityType: 'asset_pool', entityId: req.params.id,
       after: { added, machineIds }, result: 'Success',
     });
     res.json({ added });
@@ -319,10 +378,13 @@ router.post('/:id/members', requirePermission('collection:manage'), async (req, 
 router.delete('/:id/members/:machineId', requirePermission('collection:manage'), async (req, res, next) => {
   try {
     ensureDb();
-    const memberRepo = AppDataSource.getRepository(AssetPoolMemberEntity);
-    const row = await memberRepo.findOne({ where: { poolId: req.params.id, machineId: req.params.machineId } });
-    if (!row) return next(createError('Membership not found', 404, 'NOT_FOUND'));
-    await memberRepo.remove(row);
+    await answerTransaction(AppDataSource, async (db) => {
+      const memberRepo = db.getRepository(AssetPoolMemberEntity);
+      const row = await memberRepo.findOne({ where: { poolId: req.params.id, machineId: req.params.machineId } });
+      if (!row) throw createError('Membership not found', 404, 'NOT_FOUND');
+      await memberRepo.remove(row);
+      await reconcileAllAnswers(db);
+    });
     await recordAudit(req, {
       action: 'pool.members.removed', entityType: 'asset_pool', entityId: req.params.id,
       after: { machineId: req.params.machineId }, result: 'Success',
@@ -331,7 +393,7 @@ router.delete('/:id/members/:machineId', requirePermission('collection:manage'),
   } catch (err) { next(err); }
 });
 
-router.get('/:id/answers', requirePermission('dashboard:read'), async (req, res, next) => {
+router.get('/:id/answers', requirePermission('dashboard:read', globalScope), async (req, res, next) => {
   try {
     ensureDb();
     const rows = await AppDataSource.getRepository(ManualAnswerEntity).find({
@@ -341,7 +403,7 @@ router.get('/:id/answers', requirePermission('dashboard:read'), async (req, res,
   } catch (err) { next(err); }
 });
 
-router.put('/:id/answers/:controlId', requirePermission('findings:write'), async (req, res, next) => {
+router.put('/:id/answers/:controlId', requirePermission('findings:write', globalScope), async (req, res, next) => {
   try {
     ensureDb();
     const pool = await AppDataSource.getRepository(AssetPoolEntity).findOne({ where: { id: req.params.id } });
@@ -367,7 +429,7 @@ router.put('/:id/answers/:controlId', requirePermission('findings:write'), async
   } catch (err) { next(err); }
 });
 
-router.delete('/:id/answers/:controlId', requirePermission('findings:write'), async (req, res, next) => {
+router.delete('/:id/answers/:controlId', requirePermission('findings:write', globalScope), async (req, res, next) => {
   try {
     ensureDb();
     const reverted = await revertManualAnswer(AppDataSource, 'pool', req.params.id, req.params.controlId);
@@ -376,6 +438,45 @@ router.delete('/:id/answers/:controlId', requirePermission('findings:write'), as
       entityId: `${req.params.id}:${req.params.controlId}`, after: { reverted }, result: 'Success',
     });
     res.json({ reverted });
+  } catch (err) { next(err); }
+});
+
+router.post('/:id/assessment-preview', requirePermission('findings:write', globalScope), async (req, res, next) => {
+  try {
+    ensureDb();
+    const input = parseInput(answerSchema, req.body);
+    const preview = await answerTransaction(AppDataSource, (db) => previewSharedAssessment(db, {
+      ...input, scopeType: 'pool', scopeId: req.params.id, answeredBy: req.principal?.objectId ?? null,
+    }));
+    res.json(preview);
+  } catch (err) { next(err); }
+});
+
+router.post('/:id/assessments', requirePermission('findings:write', globalScope), async (req, res, next) => {
+  try {
+    ensureDb();
+    const { previewHash, confirmed, ...fields } = parseInput(answerSchema.extend({
+      previewHash: z.string().regex(/^[a-f0-9]{64}$/),
+      confirmed: z.literal(true),
+    }), req.body);
+    const input = {
+      ...fields, scopeType: 'pool' as const, scopeId: req.params.id, answeredBy: req.principal?.objectId ?? null,
+    };
+    const result = await answerTransaction(AppDataSource, async (db) => {
+      const preview = await previewSharedAssessment(db, input, true);
+      if (preview.previewHash !== previewHash) {
+        throw createError('Targets or answers changed. Preview the assessment again before applying.', 409, 'STALE_PREVIEW');
+      }
+      const result = await saveSharedAnswer(db, input);
+      await recordAudit(req, {
+        action: 'assessment.inherited', entityType: 'manual_answer', entityId: result.answer.id,
+        before: preview.targets.map((t) => ({ findingId: t.findingId, machineId: t.machineId, ...t.before })),
+        after: { ...input, confirmed, applied: result.applied, targets: preview.targets },
+        result: 'Success',
+      });
+      return { ...result, preserved: preview.preserved, missing: preview.missing };
+    });
+    res.json(result);
   } catch (err) { next(err); }
 });
 

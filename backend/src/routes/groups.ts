@@ -3,12 +3,12 @@
  */
 
 import { Router } from 'express';
+import { floorAverage, summariseCompliance } from '../services/complianceScore';
 import { AppDataSource, mockStore } from '../database/dataSource';
 import { MachineEntity } from '../models/Machine';
-import { FindingEntity } from '../models/Finding';
 import { ControlEntity } from '../models/Control';
-import { In } from 'typeorm';
 import { requirePermission } from '../middleware/authz';
+import { loadMachineCompliance } from '../services/machineCompliance';
 
 const router = Router();
 
@@ -17,18 +17,24 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
   const MOCK_MODE = process.env.MOCK_MODE === 'true';
 
   if (MOCK_MODE) {
-    const machines = mockStore.machines.filter(
+    const mockMachines = mockStore.machines.map((machine) => ({
+      ...machine,
+      complianceScore: summariseCompliance(mockStore.findings
+        .filter((finding) => finding.machineId === machine.id)
+        .map((finding) => ({ ...finding, scopeKey: finding.controlId })), null).score,
+    }));
+    const machines = mockMachines.filter(
       (m: any) => m.resourceGroupName === groupName,
     );
 
     if (!machines.length) {
       // Return all groups if id is 'all'
       if (groupName === 'all') {
-        const allGroups = [...new Set(mockStore.machines.map((m: any) => m.resourceGroupName))];
+        const allGroups = [...new Set(mockMachines.map((m: any) => m.resourceGroupName))];
         const groups = allGroups.map((rg) => {
-          const rgMachines = mockStore.machines.filter((m: any) => m.resourceGroupName === rg);
-          const avgScore = rgMachines.reduce((s: number, m: any) => s + m.complianceScore, 0) / rgMachines.length;
-          return { resourceGroupName: rg, machineCount: rgMachines.length, avgComplianceScore: Math.round(avgScore) };
+          const rgMachines = mockMachines.filter((m: any) => m.resourceGroupName === rg);
+          const avgScore = floorAverage(rgMachines.map((m: any) => m.complianceScore));
+          return { resourceGroupName: rg, machineCount: rgMachines.length, avgComplianceScore: avgScore };
         });
         return res.json({ data: groups });
       }
@@ -56,13 +62,12 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
       rollup.total++;
     }
 
-    const avgScore =
-      machines.reduce((s: number, m: any) => s + m.complianceScore, 0) / machines.length;
+    const avgScore = floorAverage(machines.map((m: any) => m.complianceScore));
 
     return res.json({
       resourceGroupName: groupName,
       machineCount: machines.length,
-      avgComplianceScore: Math.round(avgScore),
+      avgComplianceScore: avgScore,
       machines: machines.map((m: any) => ({
         id: m.id,
         name: m.name,
@@ -76,12 +81,12 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
   // ── Real DB-backed path ──────────────────────────────────────────────────
   try {
     const machineRepo = AppDataSource.getRepository(MachineEntity);
-    const findingRepo = AppDataSource.getRepository(FindingEntity);
     const controlRepo = AppDataSource.getRepository(ControlEntity);
 
     // "all" → list every distinct resource group with rolled-up scores
     if (groupName === 'all') {
       const machines = await machineRepo.find({ where: { isActive: true } });
+      const compliance = await loadMachineCompliance(AppDataSource, machines);
       const byRg = new Map<string, MachineEntity[]>();
       for (const m of machines) {
         if (!byRg.has(m.resourceGroupName)) byRg.set(m.resourceGroupName, []);
@@ -90,9 +95,7 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
       const groups = Array.from(byRg.entries()).map(([rg, ms]) => ({
         resourceGroupName: rg,
         machineCount: ms.length,
-        avgComplianceScore: Math.round(
-          ms.reduce((s, m) => s + (m.complianceScore || 0), 0) / ms.length,
-        ),
+        avgComplianceScore: floorAverage(ms.map((m) => compliance.get(m.id)!.breakdown.score)),
       }));
       return res.json({ data: groups });
     }
@@ -109,9 +112,15 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
         machines: [],
       });
     }
-    const machineIds = machines.map((m) => m.id);
-    const allFindings = await findingRepo.find({
-      where: { machineId: In(machineIds) },
+    const compliance = await loadMachineCompliance(AppDataSource, machines);
+    const allFindings = machines.flatMap((machine) => {
+      const detail = compliance.get(machine.id)!;
+      return [
+        ...detail.findings,
+        ...detail.missingControls.map((control) => ({
+          controlId: control.id, status: 'not_evaluated',
+        })),
+      ];
     });
     const controlIds = Array.from(new Set(allFindings.map((f) => f.controlId)));
     const controls = controlIds.length
@@ -140,9 +149,7 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
       r.total++;
     }
 
-    const avgScore = Math.round(
-      machines.reduce((s, m) => s + (m.complianceScore || 0), 0) / machines.length,
-    );
+    const avgScore = floorAverage(machines.map((m) => compliance.get(m.id)!.breakdown.score));
 
     res.json({
       resourceGroupName: groupName,
@@ -151,7 +158,7 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
       machines: machines.map((m) => ({
         id: m.id,
         name: m.name,
-        complianceScore: m.complianceScore,
+        complianceScore: compliance.get(m.id)!.breakdown.score,
         lastScanDate: m.lastScanDate,
       })),
       controls: Object.values(controlRollup),

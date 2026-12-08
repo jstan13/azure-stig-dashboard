@@ -7,7 +7,7 @@ import {
  * to more than one machine, authored **once** at a broader scope.
  *
  * Scope:
- *   - 'pool'     — applies to every machine in AssetPool `scopeId`.
+ *   - 'pool'     — applies to every machine in AssetPool `scopeId` or a descendant.
  *   - 'platform' — applies to every machine whose derived platform === `scopeId`
  *                  (e.g. 'azure', 'arc'). See `utils/platform.ts`.
  *
@@ -20,7 +20,7 @@ import {
  *   2. editing one answer re-propagates to all members.
  *
  * Precedence when resolving a Finding's effective answer (highest wins):
- *      machine  >  pool  >  platform  >  automated/default
+ *      machine > descendant pool > ancestor pool > platform > automated/default
  */
 @Entity('manual_answers')
 @Unique('uq_manual_answer_scope_control', ['scopeType', 'scopeId', 'controlId'])

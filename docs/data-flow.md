@@ -7,15 +7,50 @@ This document describes how data moves through the Azure STIG Dashboard at every
 ## 1. Ingestion — Azure → Database
 
 > **Pull model, not real-time.** The dashboard reads from the database; the
-> database is refreshed only when a scan runs. Scans are triggered manually
+> findings are refreshed only when evidence is collected or reviewed. Activating
+> newer STIG content also changes the required denominator immediately, without
+> pretending that machines have already been evaluated against it. Scans are triggered manually
 > (`POST /api/scan/trigger`) or by the optional recurring scheduler
 > (`SCAN_SCHEDULE_ENABLED=true`, cadence via `SCAN_CRON_SCHEDULE` —
 > [`scanScheduler.ts`](../backend/src/scanning/scanScheduler.ts), off by default).
 > Each run is a batch pull whose cost scales with fleet size; overlapping runs
 > are skipped. On a new deployment coverage fills in **gradually** — inventory on
 > the first run, Policy/Defender posture once Azure finishes evaluating
-> (~30 min–24 h), and the bulk (~80–90%) only after Guest Configuration reports
-> in, which can take **hours to days**. See README "Schedule automatic refreshes".
+> (source-dependent delays), and guest evidence only after successful applicable
+> assessments or collected Guest Configuration reports. No fixed rule-coverage
+> percentage or real-time guest-change detection is guaranteed.
+> The overview refreshes stored results every 30 seconds; this is not the
+> collection cadence. The backend policy and independent Function timers govern
+> collection. See README "Agentless monitoring and overview drilldowns".
+
+### Content updates and baseline reassessments
+
+The backend checks the DISA catalog hourly and at startup. By default it stages,
+strictly validates, and activates newer releases for installed active benchmark
+families. `STIG_AUTO_IMPORT=false` preserves manual approval;
+`STIG_IMPORT_CRON` can retain a separate activation window. Identity/version
+matching, duplicate-rule rejection, a pinned artifact hash, transactional
+activation, and PostgreSQL locks prevent ambiguous, partial, downgraded, or
+concurrent activation. Failed staging/application is persisted and visible.
+The update-cycle audit records success, partial errors, and interrupted checks.
+
+`stig_assessment_jobs` is a durable per-machine/per-version queue. A minute
+worker reconciles active inventory with required OS releases, including after
+restart, and processes up to five due jobs sequentially. Compatible Windows
+assessments run through existing VM/Arc Run Command. Offline/unsupported releases
+remain blocked and retry hourly; actual scan failures retry hourly. A shared
+assessment lock also covers manual/comprehensive in-guest audits. Superseded
+or inactive-machine work is not executed. Queue failures do not manufacture
+passing findings.
+PowerSTIG uses the current reference test's detailed resource states, not
+`Get-DscConfigurationStatus` history; it does not apply the reference configuration.
+
+The overview links to release/assessment health in STIG Library, including
+filtered, paginated outstanding jobs and each affected machine. A successful
+scanner run is not full rule coverage. Scanner binary updates, executable Linux
+content, Arc Guest Configuration collection, and prompt ongoing drift
+collection are separate work still required; this queue is baseline
+reassessment, not a continuous host monitor.
 
 ```
 Trigger (scheduler / POST /api/scan/trigger)
@@ -39,7 +74,8 @@ ScanOrchestrator.runScan(options)
   ├─ Guest Configuration ingestion (ingestGuestConfiguration)
   │     Azure Guest Configuration assignment reports API
   │     → per-VM in-guest DSC compliance (registry, audit policy, services, …)
-  │     → mapped to Control via vulnId; the bulk (~80-90%) of a STIG
+  │     → version-scoped rule evidence; native VM report ingestion currently
+  │       does not collect Arc assignment reports
   │     → set GUEST_CONFIG_INGEST=off to skip when GC is not deployed
   │
   └─ ARMConnector.scan()
@@ -66,7 +102,9 @@ ScanOrchestrator.persistResults()
 `defender` ▸ `azure-policy` ▸ `resource-graph`. In-guest scanners read actual OS
 state and outrank cloud-plane connectors, which only cover a thin slice of a
 STIG. Guest Configuration (or the PowerSTIG/SCAP Run Command path) is required
-to reach full coverage — see the README "Source coverage & precedence" section.
+for guest rule evidence, but does not establish full coverage by itself. Older
+stronger-source findings can still block newer weaker-source observations; source
+precedence is not a freshness guarantee.
 
 **Mock mode** (`MOCK_MODE=true`): connectors return pre-seeded data from
 `mockSeed.ts` without making any HTTP calls.
@@ -123,18 +161,26 @@ direct-mapping file shape.
 ```
 Browser loads /dashboard
   │
-  ├─ GET /api/machines?page=1&pageSize=20
-  │     └─ Machine[] with latestScan, complianceScore, findingCounts
+  ├─ GET /api/hierarchy/kpis + GET /api/hierarchy
+  │     └─ Current required-release scores/counts, including missing rules
+  ├─ GET /api/machines?pageSize=100
+  │     └─ Chart sample; inventory pagination exposes the complete matching set
   │           │
   │           └─ Dashboard KPI cards, BarChart (score per machine)
   │
   ├─ GET /api/scan (latest scan info for header)
   │
-  └─ ComplianceDonut: aggregated open/closed/na counts from machine list
+  ├─ GET /api/scan/schedule (backend scheduling status, next run, last error)
+  └─ Repeat reads every 30 seconds; refresh errors are visible
+
+Overview card → /inventory?findingStatus=open&severity=high (example CAT I)
+  ├─ GET /api/machines with the same filters; filtering precedes pagination
+  └─ Host link preserves finding filters on /machines/:id
 
 Browser loads /machines/:id
   ├─ GET /api/machines/:id
-  │     └─ full Machine with Finding[] (all controls for that machine)
+  │     └─ Current-release Finding[], required benchmarks and missingControls[]
+  │        Older/out-of-scope findings are returned separately as historicalFindings[]
   │
   └─ ComplianceDonut + findings DetailsList + per-finding edit Panel
         PATCH /api/machines/:machineId/findings/:findingId
@@ -148,6 +194,15 @@ Browser loads /groups/:id
 ```
 
 ---
+
+Current score computation is batched in `loadMachineCompliance`. OS requirements
+come from active imported releases independently of scanner capability or Arc
+connectivity. Finding control IDs are release-specific: older evidence cannot
+satisfy a new release. Missing results count against the score; N/A is excluded;
+percentages are truncated, never rounded up to 100. Unknown coverage is labeled,
+and database or missing-content failures are surfaced rather than converted to
+successful coverage. Applicability remains OS-based, not complete application or
+domain-role discovery. Historical snapshots are not retroactively recalculated.
 
 ## 4. Export — Database → STIG Viewer file
 

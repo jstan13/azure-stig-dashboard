@@ -20,7 +20,7 @@ import type { AuditEntry, AuditWriter } from '../auth/audit';
 export class TypeOrmAuditWriter implements AuditWriter {
   private readonly repo: Repository<AuditLogEntity>;
 
-  constructor(dataSource: DataSource) {
+  constructor(dataSource: Pick<DataSource, 'getRepository'>) {
     this.repo = dataSource.getRepository(AuditLogEntity);
   }
 

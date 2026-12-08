@@ -17,15 +17,16 @@ TEMPLATE="/usr/share/nginx/html/runtime-config.js"
 : "${API_URL:=}"
 : "${API_SCOPE:=}"
 : "${MOCK_MODE:=false}"
+: "${CKLB_WORKSPACE_ENABLED:=false}"
 # Upstream for the nginx /api/ proxy. The compose default only resolves on the
 # compose network; App Service supplies the backend's public origin.
 : "${BACKEND_ORIGIN:=http://backend:3001}"
 
-export AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_CLOUD AZURE_AUTHORITY_HOST API_URL API_SCOPE MOCK_MODE
+export AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_CLOUD AZURE_AUTHORITY_HOST API_URL API_SCOPE MOCK_MODE CKLB_WORKSPACE_ENABLED
 
 # Render in-place. envsubst is provided by the `gettext` Alpine package.
 TMP=$(mktemp)
-envsubst '${AZURE_CLIENT_ID} ${AZURE_TENANT_ID} ${AZURE_CLOUD} ${AZURE_AUTHORITY_HOST} ${API_URL} ${API_SCOPE} ${MOCK_MODE}' \
+envsubst '${AZURE_CLIENT_ID} ${AZURE_TENANT_ID} ${AZURE_CLOUD} ${AZURE_AUTHORITY_HOST} ${API_URL} ${API_SCOPE} ${MOCK_MODE} ${CKLB_WORKSPACE_ENABLED}' \
   < "$TEMPLATE" > "$TMP"
 mv "$TMP" "$TEMPLATE"
 

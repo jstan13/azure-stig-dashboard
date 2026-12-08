@@ -12,5 +12,6 @@ window.__APP_CONFIG__ = {
   AZURE_AUTHORITY_HOST: "${AZURE_AUTHORITY_HOST}",
   API_URL:              "${API_URL}",
   API_SCOPE:            "${API_SCOPE}",
-  MOCK_MODE:            "${MOCK_MODE}"
+  MOCK_MODE:            "${MOCK_MODE}",
+  CKLB_WORKSPACE_ENABLED: "${CKLB_WORKSPACE_ENABLED}"
 };

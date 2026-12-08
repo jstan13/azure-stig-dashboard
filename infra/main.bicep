@@ -178,8 +178,8 @@ var appHostSuffix = isGov ? 'azurewebsites.us' : 'azurewebsites.net'
 var authorityHost = isGov ? 'https://login.microsoftonline.us' : 'https://login.microsoftonline.com'
 var graphHost = cloudEnvironment == 'AzureUSGovernmentDoD' ? 'https://dod-graph.microsoft.us' : (isGov ? 'https://graph.microsoft.us' : 'https://graph.microsoft.com')
 var armHost = isGov ? 'https://management.usgovcloudapi.net' : 'https://management.azure.com'
-var backendLinuxFxVersion  = empty(backendImage)  ? 'NODE|20-lts' : 'DOCKER|${backendImage}'
-var frontendLinuxFxVersion = empty(frontendImage) ? 'NODE|20-lts' : 'DOCKER|${frontendImage}'
+var backendLinuxFxVersion  = empty(backendImage)  ? 'NODE|22-lts' : 'DOCKER|${backendImage}'
+var frontendLinuxFxVersion = empty(frontendImage) ? 'NODE|22-lts' : 'DOCKER|${frontendImage}'
 var backendRegistryUrl  = 'https://${first(split(backendImage, '/'))}'
 var frontendRegistryUrl = 'https://${first(split(frontendImage, '/'))}'
 var autoAppServiceSku = trackedHostCount <= 150 ? 'B1' : 'S1'
@@ -379,7 +379,7 @@ var backendAppSettings = concat([
   { name: 'APPINSIGHTS_INSTRUMENTATIONKEY', value: appInsights.properties.InstrumentationKey      }
   { name: 'FRONTEND_URL',                   value: 'https://${frontendName}.${appHostSuffix}'     }
 ], dbAppSettings, empty(backendImage) ? [
-  { name: 'WEBSITE_NODE_DEFAULT_VERSION',   value: '~20'                                          }
+  { name: 'WEBSITE_NODE_DEFAULT_VERSION',   value: '~22'                                          }
   { name: 'SCM_DO_BUILD_DURING_DEPLOYMENT', value: 'false'                                        }
   { name: 'ENABLE_ORYX_BUILD',               value: 'false'                                        }
 ] : [
@@ -595,7 +595,7 @@ resource funcApp 'Microsoft.Web/sites@2023-01-01' = if (effectiveEnableScheduler
     serverFarmId: funcPlan.id
     httpsOnly: true
     siteConfig: {
-      linuxFxVersion: 'NODE|20'
+      linuxFxVersion: 'NODE|22'
       minTlsVersion: '1.2'
       ftpsState: 'Disabled'
       appSettings: concat(empty(schedulerPackageUrl) ? [] : [
@@ -604,7 +604,7 @@ resource funcApp 'Microsoft.Web/sites@2023-01-01' = if (effectiveEnableScheduler
         { name: 'AzureWebJobsStorage',                 value: 'DefaultEndpointsProtocol=https;AccountName=${funcStorage.name};AccountKey=${funcStorage.listKeys().keys[0].value};EndpointSuffix=${environment().suffixes.storage}' }
         { name: 'FUNCTIONS_EXTENSION_VERSION',         value: '~4' }
         { name: 'FUNCTIONS_WORKER_RUNTIME',            value: 'node' }
-        { name: 'WEBSITE_NODE_DEFAULT_VERSION',        value: '~20' }
+        { name: 'WEBSITE_NODE_DEFAULT_VERSION',        value: '~22' }
         { name: 'SCM_DO_BUILD_DURING_DEPLOYMENT',      value: 'false' }
         { name: 'ENABLE_ORYX_BUILD',                    value: 'false' }
         { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }

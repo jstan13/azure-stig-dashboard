@@ -4,7 +4,7 @@
  * and a CAT I/II/III badge stack.
  */
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Stack, Text, SearchBox, Spinner, SpinnerSize, MessageBar, MessageBarType,
   IconButton,
@@ -69,6 +69,8 @@ const Icon = ({ name, size = 14, color = '#605e5c', mr = 6 }: any) => (
 
 export default function CloudExplorerPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tenantId = searchParams.get('tenantId');
   const [tenants, setTenants] = useState<TenantNode[]>([]);
   const [loading, setLoading] = useState(true);
   const [error,   setError]   = useState<string | null>(null);
@@ -122,8 +124,9 @@ export default function CloudExplorerPage() {
   // simple substring filter — show any branch that contains a match
   const matches = (s?: string) => !filter || (s || '').toLowerCase().includes(filter.toLowerCase());
   const filteredTenants = useMemo(() => {
-    if (!filter) return tenants;
-    return tenants
+    const scoped = tenantId ? tenants.filter((tenant) => tenant.id === tenantId) : tenants;
+    if (!filter) return scoped;
+    return scoped
       .map((t) => {
         const subs = t.subscriptions.map((s) => {
           const rgs = s.resourceGroups.map((rg) => {
@@ -139,13 +142,20 @@ export default function CloudExplorerPage() {
       })
       .filter((t) => t.subscriptions.length > 0 || matches(t.name));
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenants, filter]);
+  }, [tenants, filter, tenantId]);
 
   if (loading) return <Spinner size={SpinnerSize.large} label="Loading cloud hierarchy…" style={{ marginTop: 60 }} />;
   if (error)   return <MessageBar messageBarType={MessageBarType.error}>{error}</MessageBar>;
 
   return (
     <Stack tokens={{ childrenGap: 16 }}>
+      {tenantId && (
+        <MessageBar messageBarType={MessageBarType.info} onDismiss={() => {
+          const next = new URLSearchParams(searchParams); next.delete('tenantId'); setSearchParams(next);
+        }}>
+          Showing selected tenant: {tenants.find((tenant) => tenant.id === tenantId)?.name || tenantId}.
+        </MessageBar>
+      )}
       <Stack horizontal horizontalAlign="space-between" verticalAlign="center" wrap tokens={{ childrenGap: 8 }}>
         <Stack>
           <Text variant="xxLarge" style={{ fontWeight: 700 }}>Cloud Explorer</Text>

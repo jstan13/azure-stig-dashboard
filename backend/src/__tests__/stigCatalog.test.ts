@@ -45,6 +45,23 @@ describe('Cyber.mil STIG catalog', () => {
     expect(() => parseCatalogResponse('<html>sign in</html>')).toThrow();
   });
 
+  it('chooses the highest numeric release even when an older package was uploaded later', () => {
+    const entries = parseCatalogResponse({
+      returnValue: [
+        {
+          FileName: 'Example STIG - Ver 2, Rel 10', UploadDate: '2026-05-01',
+          DownloadLink: 'https://dl.dod.cyber.mil/Example_V2R10_STIG.zip', RawDownloadType: 'STIGs',
+        },
+        {
+          FileName: 'Example STIG - Ver 2, Rel 9', UploadDate: '2026-08-01',
+          DownloadLink: 'https://dl.dod.cyber.mil/Example_V2R9_STIG.zip', RawDownloadType: 'STIGs',
+        },
+      ],
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].version).toBe('V2R10');
+  });
+
   it('normalizes abbreviated Cyber.mil version labels', () => {
     expect(normaliseVersionString('Windows STIG - Ver 3, Rel 2')).toBe('V3R2');
     expect(normaliseVersionString('Microsoft IIS STIG U_MS_IIS_V3R4_STIG.zip')).toBe('V3R4');

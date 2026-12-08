@@ -7,10 +7,12 @@
  */
 
 import { Router } from 'express';
+import { floorAverage } from '../services/complianceScore';
 import { AppDataSource, mockStore } from '../database/dataSource';
 import { MachineEntity } from '../models/Machine';
-import { FindingEntity } from '../models/Finding';
 import { requirePermission } from '../middleware/authz';
+import { loadMachineCompliance } from '../services/machineCompliance';
+import { summariseCompliance } from '../services/complianceScore';
 
 const router = Router();
 const isMock = () => process.env.MOCK_MODE === 'true';
@@ -18,11 +20,33 @@ const isMock = () => process.env.MOCK_MODE === 'true';
 /** Load machines + findings in a normalised shape from either store. */
 async function loadData(): Promise<{ machines: any[]; findings: any[] }> {
   if (isMock()) {
-    return { machines: mockStore.machines, findings: mockStore.findings };
+    return {
+      machines: mockStore.machines.map((machine) => {
+        const summary = summariseCompliance(mockStore.findings
+          .filter((finding) => finding.machineId === machine.id)
+          .map((finding) => ({ ...finding, scopeKey: finding.controlId })), null);
+        return { ...machine, complianceScore: summary.score, complianceSummary: summary };
+      }),
+      findings: mockStore.findings,
+    };
   }
   const machines = await AppDataSource.getRepository(MachineEntity).find({ where: { isActive: true } });
-  const findings = await AppDataSource.getRepository(FindingEntity).find();
-  return { machines, findings };
+  const details = await loadMachineCompliance(AppDataSource, machines);
+  return {
+    machines: machines.map((machine) => ({
+      ...machine, complianceScore: details.get(machine.id)!.breakdown.score,
+      complianceSummary: details.get(machine.id)!.breakdown,
+    })),
+    findings: machines.flatMap((machine) => {
+      const detail = details.get(machine.id)!;
+      return [
+        ...detail.findings,
+        ...detail.missingControls.map((control) => ({
+          machineId: machine.id, controlId: control.id, severity: control.severity, status: 'not_evaluated',
+        })),
+      ];
+    }),
+  };
 }
 
 // ── shared helpers ────────────────────────────────────────────────────────────
@@ -36,6 +60,7 @@ interface RollupCounts {
   notAFinding: number;
   notApplicable: number;
   notReviewed: number;
+  notEvaluated: number;
 }
 
 function emptyRollup(): RollupCounts {
@@ -48,6 +73,7 @@ function emptyRollup(): RollupCounts {
     notAFinding: 0,
     notApplicable: 0,
     notReviewed: 0,
+    notEvaluated: 0,
   };
 }
 
@@ -72,6 +98,8 @@ function tallyFindings(findings: any[]): RollupCounts {
       r.notAFinding++;
     } else if (f.status === 'not_applicable') {
       r.notApplicable++;
+    } else if (f.status === 'not_evaluated') {
+      r.notEvaluated++;
     } else {
       r.notReviewed++;
     }
@@ -80,8 +108,7 @@ function tallyFindings(findings: any[]): RollupCounts {
 }
 
 function avgScore(machines: any[]): number {
-  if (!machines.length) return 0;
-  return Math.round(machines.reduce((s, m) => s + (m.complianceScore || 0), 0) / machines.length);
+  return floorAverage(machines.map((m) => m.complianceScore || 0));
 }
 
 // ── GET /api/hierarchy ────────────────────────────────────────────────────────
@@ -217,6 +244,9 @@ router.get('/kpis', requirePermission('dashboard:read'), async (_req, res, next)
       machineCount: machines.length,
       avgComplianceScore: avgScore(machines),
       machinesBelow80: machines.filter((m: any) => (m.complianceScore || 0) < 80).length,
+      machinesNotEvaluated: machines.filter((m: any) => m.complianceSummary.notEvaluated > 0).length,
+      machinesUnknownCoverage: machines.filter((m: any) => m.complianceSummary.basis === 'findings').length,
+      machinesOffline: machines.filter((m: any) => m.status !== 'online').length,
       rollup: tallyFindings(findings),
       lastScanAt: lastScan || null,
     });

@@ -25,6 +25,12 @@ import { ComputeManagementClient } from '@azure/arm-compute';
 import { HybridComputeManagementClient } from '@azure/arm-hybridcompute';
 import { logger } from '../utils/logger';
 import { azureClientOptions, azureCredential } from '../connectors/azureClientOptions';
+import {
+  POWERSTIG_MODULE_VERSION,
+  isPowerStigVersionSupported,
+  powerStigBenchmarkKey,
+  resolvePowerStigBenchmark,
+} from './powerStigSupport';
 
 export interface PowerStigRunOptions {
   machineId: string;
@@ -200,41 +206,7 @@ function buildRuleFilter(targetRuleIds?: string[]): string {
   return `$results = $results | Where-Object { $_.RuleId -in @(${list}) }`;
 }
 
-type PowerStigBenchmark =
-  | { resource: 'WindowsServer'; osVersion: string; osRole: 'MS' | 'DC' }
-  | { resource: 'WindowsClient'; osVersion: '10' | '11' };
-
-export function resolvePowerStigBenchmark(benchmarkId: string): PowerStigBenchmark | null {
-  const normalized = benchmarkId.toLowerCase().replace(/[_-]+/g, ' ');
-  const serverVersion = normalized.match(/windows server (2012 r2|2012|2016|2019|2022)/)?.[1];
-  if (!serverVersion || normalized.includes('dns') || normalized.includes('domain name system')) {
-    const clientVersion = normalized.match(/windows (10|11)(?:\s|$)/)?.[1] as '10' | '11' | undefined;
-    return clientVersion ? { resource: 'WindowsClient', osVersion: clientVersion } : null;
-  }
-
-  return {
-    resource: 'WindowsServer',
-    osVersion: serverVersion.replace(/\s+/g, ''),
-    osRole: normalized.includes('domain controller') || /(?:^|\s)dc(?:\s|$)/.test(normalized) ? 'DC' : 'MS',
-  };
-}
-
-export function isPowerStigVersionSupported(benchmarkId: string, stigVersion: string): boolean {
-  const benchmark = resolvePowerStigBenchmark(benchmarkId);
-  const normalizedVersion = stigVersion.trim().toUpperCase();
-  if (!benchmark || !/^V\d+R\d+$/.test(normalizedVersion)) return false;
-
-  if (benchmark.resource === 'WindowsServer' && benchmark.osVersion === '2022') {
-    return normalizedVersion === 'V2R8';
-  }
-
-  return true;
-}
-
-export function powerStigBenchmarkKey(benchmarkId: string): string | null {
-  const benchmark = resolvePowerStigBenchmark(benchmarkId);
-  return benchmark ? JSON.stringify(benchmark) : null;
-}
+export { resolvePowerStigBenchmark, isPowerStigVersionSupported, powerStigBenchmarkKey };
 
 function normalizePowerStigVersion(version: string): string {
   const disaVersion = version.match(/^V(\d+)R(\d+)$/i);
@@ -246,7 +218,7 @@ function normalizePowerStigVersion(version: string): string {
 }
 
 export function buildAuditScript(opts: PowerStigRunOptions): string {
-  const moduleVersion = '4.30.0';
+  const moduleVersion = POWERSTIG_MODULE_VERSION;
   const moduleRepository = process.env.POWERSTIG_REPOSITORY || 'PSGallery';
   const allowModuleInstall = process.env.POWERSTIG_ALLOW_INSTALL !== 'false';
   const benchmark = resolvePowerStigBenchmark(opts.benchmarkId);
@@ -270,7 +242,7 @@ $ErrorActionPreference = 'Stop'
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process -Force
 
 # ── 1. Ensure PowerSTIG is installed ─────────────────────────────────────────
-if (-not (Get-Module -ListAvailable -Name PowerSTIG | Where-Object { $_.Version -ge '${moduleVersion}' })) {
+if (-not (Get-Module -ListAvailable -Name PowerSTIG | Where-Object { $_.Version -eq '${moduleVersion}' })) {
     Write-Host "Installing PowerSTIG ${moduleVersion}..."
 ${installModule}
 }
@@ -292,10 +264,10 @@ Invoke-Expression $configurationSource
 
 $auditPath = Join-Path $env:TEMP ('stig-tracker-' + [guid]::NewGuid().ToString('N'))
 StigTrackerAudit -OutputPath $auditPath | Out-Null
-$null = Test-DscConfiguration -ReferenceConfiguration (Join-Path $auditPath 'localhost.mof')
-$audit = Get-DscConfigurationStatus -All |
-  Sort-Object StartDate -Descending |
-  Select-Object -First 1
+$audit = Test-DscConfiguration -ReferenceConfiguration (Join-Path $auditPath 'localhost.mof') -Detailed
+if ($null -eq $audit -or -not $audit.PSObject.Properties['InDesiredState']) {
+  throw 'DSC did not return a detailed result for the current reference audit'
+}
 
 # ── 3. Translate DSC resource state into rule results ─────────────────────────
 $results = @()

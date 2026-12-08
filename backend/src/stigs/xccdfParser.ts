@@ -13,7 +13,7 @@
  *   <ident>            → CCI list
  */
 
-import { XMLParser } from 'fast-xml-parser';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { logger } from '../utils/logger';
 import { parseCheckContent } from './checkTypeParser';
 
@@ -68,8 +68,12 @@ const parser = new XMLParser({
 /**
  * Parse a DISA XCCDF XML string into a ParsedBenchmark.
  */
-export function parseXccdf(xml: string): ParsedBenchmark {
+export function parseXccdf(xml: string, options: { strict?: boolean } = {}): ParsedBenchmark {
   logger.info('[XCCDFParser] Parsing XCCDF document');
+  if (options.strict) {
+    const validation = XMLValidator.validate(xml);
+    if (validation !== true) throw new Error(`Invalid XCCDF XML: ${validation.err.msg}`);
+  }
 
   const doc = parser.parse(xml);
   const benchmark = doc['Benchmark'] || doc['xccdf:Benchmark'] || doc['cdf:Benchmark'];
@@ -97,6 +101,9 @@ export function parseXccdf(xml: string): ParsedBenchmark {
     : `V${rawVersion.match(/(\d+)/)?.[1] || '0'}R${releaseMatch?.[1] || '0'}`;
 
   const groups: any[] = ensureArray(benchmark['Group']);
+  if (options.strict && (benchmark['Rule'] || groups.some((group) => group['Group']))) {
+    throw new Error('Unsupported XCCDF rule structure; refusing a partial import');
+  }
   logger.info(`[XCCDFParser] Found ${groups.length} groups in ${benchmarkId}`);
 
   const controls: ParsedControl[] = [];
@@ -108,9 +115,13 @@ export function parseXccdf(xml: string): ParsedBenchmark {
     const rules = ensureArray(group['Rule']);
     for (const rule of rules) {
       try {
+        if (options.strict && !SEVERITY_MAP[String(rule['@_severity'] || '').toLowerCase()]) {
+          throw new Error(`Invalid or missing severity in rule ${rule['@_id'] || '(missing ID)'}`);
+        }
         const control = parseRule(rule, vulnId, groupTitle, benchmarkId, title);
         if (control) controls.push(control);
       } catch (err: any) {
+        if (options.strict) throw err;
         logger.warn(`[XCCDFParser] Failed to parse rule in group ${vulnId}: ${err.message}`);
       }
     }

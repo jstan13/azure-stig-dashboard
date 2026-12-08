@@ -93,7 +93,7 @@ Prefer clicking a button? Use these. They run the same Bicep template. The tenan
 React (Fluent UI + MSAL.js)
         │  HTTPS + Azure AD JWT
         ▼
-Express API (Node 20 / TypeScript)
+Express API (Node 22 / TypeScript)
   ├── Azure Resource Graph connector
   ├── Azure Policy connector
   ├── Defender for Cloud connector (assessments + sub-assessments)
@@ -123,6 +123,7 @@ Full details: [docs/architecture.md](docs/architecture.md) · [docs/data-flow.md
 | **Data model** | 13 TypeORM entities: Machine, Control, Finding, Scan, Checklist, Exception, AuditLog, … |
 | **Dashboard** | Compliance donut, per-machine bar chart, inventory table, audit timeline |
 | **Findings** | Per-control status edit, comments, finding details — all logged to audit trail |
+| **Cross-checklist assessment (experimental)** | Import CKLBs, compare an exact rule/release, explicitly select hosts, apply one reviewed decision, and download individual CKLBs or a ZIP. PostgreSQL required; disabled by default pending actual SCC/STIG Viewer 3 acceptance. See [workflow](#experimental-cross-checklist-cklb-assessment). |
 | **Export** | STIG Viewer `.ckl` XML · JSON · CSV |
 | **Mock mode** | `MOCK_MODE=true` — full app with demo data, zero Azure credentials needed (add `ALLOW_MOCK_IN_PRODUCTION=true` alongside `NODE_ENV=production`). Deployed with demo mode on, the template provisions no database server. |
 | **Auto-update** | Administration → Updates. Off / notify / install automatically, with per-release approval or unattended ("set and forget"), a maintenance window in your timezone, and automatic rollback if the new version fails its health check. Your database is never redeployed. |
@@ -151,7 +152,7 @@ docker compose up --build
 
 ### Local dev servers
 
-**Prerequisites:** Node.js 20+, npm 10+
+**Prerequisites:** Node.js 22.13+, npm 10+
 
 ```bash
 # Install all workspace dependencies
@@ -188,8 +189,8 @@ The ARM template provisions:
 | Resource | SKU / tier |
 |---|---|
 | App Service Plan | B1 Linux (configurable) |
-| Backend App Service | Node 20 LTS |
-| Frontend App Service | Node 20 LTS (Vite static bundle) |
+| Backend App Service | Node 22 LTS |
+| Frontend App Service | Node 22 LTS (Vite static bundle) |
 | PostgreSQL Flexible Server | Burstable B1ms + `AllowAzureServices` firewall rule (not created in demo mode) |
 | Application Insights | Pay-as-you-go |
 
@@ -400,9 +401,9 @@ Note: East US retail feed did not return `B1` for App Service during sampling, e
 
 This dashboard is the **central system of record and reporting layer** for STIG compliance across your Azure (and Azure Arc-connected) estate. It is *not* a SCAP scanner, a vulnerability scanner, or a remediation engine on its own — it **orchestrates, ingests, normalises, and reports** on data those other tools produce.
 
-### Quarterly STIG content lifecycle
+### Automatic STIG content lifecycle
 
-The tracker polls the official DISA Cyber Exchange catalog weekly by default
+The tracker polls the official DISA Cyber Exchange catalog hourly by default
 instead of assuming the STIG and GPO packages appear on the first day of a
 quarter. When an installed benchmark has a newer release, the backend:
 
@@ -410,23 +411,68 @@ quarter. When an installed benchmark has a newer release, the backend:
 2. records its SHA-256 hash and parses it without changing the active release;
 3. stages a rule-level summary of added, removed, changed, and
    severity-changed vulnerability IDs in **STIG Library**;
-4. requires an operator with `stig:import` to approve and activate that exact
-   hashed package; and
+4. automatically activates the validated, exact hashed package (or waits for
+   an operator with `stig:import` when automatic activation is disabled); and
 5. retains the old version and version-qualified controls so historical
    findings continue to reference the content against which they were assessed.
 
-The defaults are approval-gated:
+Default configuration:
 
 ```env
-STIG_CHECK_CRON=0 6 * * 1
-STIG_IMPORT_CRON=0 3 1 1,4,7,10 *
-STIG_AUTO_IMPORT=false
+STIG_CHECK_CRON=0 * * * *
+STIG_AUTO_IMPORT=true
+STIG_REASSESS_ENABLED=true
 ```
 
-Set `STIG_AUTO_IMPORT=true` only if the authorization boundary permits
-unattended activation. The quarterly job stages whatever is available at run
-time and activates ready candidates; the weekly discovery means a late DISA
-publication is still detected.
+Set `STIG_AUTO_IMPORT=false` where authorization requires manual approval.
+Set `STIG_REASSESS_ENABLED=false` to prohibit automatic baseline reassessment.
+Existing explicit environment overrides are honored. `STIG_IMPORT_CRON`, if
+set, retains a separate activation schedule; remove a legacy quarterly value
+to activate validated releases during hourly checks. Schedules use server time.
+Discovery runs once at startup and then on its configured schedule.
+
+Catalog matching must be exact and unambiguous after title normalization.
+Numerically older versions cannot replace the current release. Downloaded
+content must match the staged benchmark ID and version, contain unique,
+nonempty rules, and pass strict parsing. Activation writes benchmark metadata,
+rules, version status, and its audit entry in one database transaction. Each
+benchmark failure is isolated; a bad release does not stop healthy updates.
+Recognized Windows-family identity changes require the same normalized product
+title, OS version, and PowerSTIG role family. For example, the Server 2022
+member-server archived ID differs from the current generic DISA ID. Its
+replacement is activated and the original benchmark/version retired in the
+same transaction, retaining historical controls/findings. Domain-controller,
+different-product, and unrecognized identity changes are not silently merged.
+The SHA-256 hash pins the downloaded artifact; it is not an independent
+publisher-signature verification.
+
+The durable reassessment queue reconciles active inventory with active required
+OS releases every minute. It also repairs missed enqueue work after a restart
+and covers newly discovered machines. Five due jobs are processed per worker
+pass, sequentially. PostgreSQL locks serialize remote assessments against
+manual/comprehensive assessments and prevent duplicate workers/activation.
+Offline or scanner-incompatible hosts are explicitly **blocked** and rechecked
+hourly; scanner failures retry hourly, and a busy scanner retries after a
+minute. Interrupted work is recoverable. Requirements and the score change
+with content activation, **before** a fresh scan succeeds; old-release results
+do not satisfy new requirements.
+
+The overview and STIG Library show durable last-check outcome, activation
+failures, queued/running/blocked/failed reassessments, and machine drilldowns.
+These status displays refresh every 30 seconds. Queue completion means the
+scanner finished, **not** that every rule was automatically evaluated.
+PowerSTIG reads the detailed result of the current
+`Test-DscConfiguration -ReferenceConfiguration` invocation, not a historical
+DSC job's status. This tests the reference without applying security settings.
+
+**Not implemented by content automation:** new benchmark-family discovery,
+automatic PowerSTIG/SCC/OpenSCAP binary upgrades, verified executable Linux
+SCAP/profile management, or continuous drift collection. PowerSTIG remains
+pinned; a newer unsupported DISA baseline becomes visibly unevaluated/blocked,
+not falsely compliant. Linux manual XCCDF is not executable SCAP content.
+Recurring estate-wide collection still requires enabling the comprehensive
+scan policy (or configuring the independent Function scheduler). No extra host
+monitoring component or automatic security/GPO remediation is introduced.
 
 ### DISA GPO release lifecycle (test → production)
 
@@ -518,7 +564,7 @@ GPO_JOB_LEASE_MINUTES=60           # agent lease before a job is retried (3 atte
 | **Microsoft Defender for Cloud** | CSPM + workload protection | **Ingested** — [`defenderConnector.ts`](backend/src/connectors/defenderConnector.ts) maps assessment IDs → STIG controls |
 | **Azure Resource Graph / ARM** | Resource inventory | **Ingested** — [`resourceGraphConnector.ts`](backend/src/connectors/resourceGraphConnector.ts), [`armConnector.ts`](backend/src/connectors/armConnector.ts) |
 | **Azure Arc** | On-prem/multi-cloud machine onboarding | **Required** for non-Azure hosts you want to scan |
-| **Azure Guest Configuration** | Push DSC/PowerSTIG to VMs and Arc machines | **Required for full STIG coverage** — [`guestConfigDeployer.ts`](backend/src/scanning/guestConfigDeployer.ts). Azure Policy + Defender alone cover only ~5–15% of a STIG (cloud-plane posture). The remaining in-guest OS settings are surfaced through Guest Configuration (or the PowerSTIG/SCAP Run Command path). See [Source coverage & precedence](#source-coverage--precedence). |
+| **Azure Guest Configuration** | Assign DSC packages to VMs and Arc machines | In-guest evidence requires an applicable, deployed package and collected rule-level reports. Neither agent presence nor assignment compliance establishes full STIG coverage. See [Source coverage & precedence](#source-coverage--precedence). |
 | **ACAS / Tenable Nessus** | Vulnerability (CVE) scanning | **Keep separate** — different data class (CVEs ≠ STIG rules); roadmap item below |
 | **Splunk / Microsoft Sentinel** | SIEM / log correlation | **Keep** — point at this app's App Insights workspace; roadmap for native push |
 | **Wazuh / OSSEC** | HIDS + SCAP | **Keep** if already deployed; we don't replace HIDS |
@@ -570,27 +616,189 @@ Configuration sync).
 | Source | `sourceType` | Sees | Approx. STIG coverage | Fidelity |
 |---|---|---|---|---|
 | Human reviewer (manual / STIG Manager edit) | `manual`, `stig-manager` | Reviewer decisions, NA justifications, risk acceptance | n/a | **Highest — never auto-overwritten** |
-| PowerSTIG (DSC) | `powerstig` | Real in-guest OS state (registry, audit policy, user rights, services, …) | ~80–90% | 100 |
-| DISA SCC | `scc` | Windows SCAP/ARF in-guest results | ~80–90% | 95 |
-| OpenSCAP / SCAP | `openscap`, `scap` | Linux/Windows SCAP/ARF in-guest results | ~80–90% | 90 |
-| **Azure Guest Configuration** | `guest-configuration` | In-guest OS state via the GC agent (agentless to operate, fleet-wide) | ~80–90% | 85 |
+| PowerSTIG (DSC) | `powerstig` | Real in-guest OS state (registry, audit policy, user rights, services, …) | Depends on OS, release, and returned rules | 100 |
+| DISA SCC | `scc` | Reserved source precedence; no automatic SCC runner is wired into comprehensive scans | Not established | 95 |
+| OpenSCAP / SCAP | `openscap`, `scap` | In-guest XCCDF/ARF results; see the Linux limitation below | Depends on runnable SCAP content | 90 |
+| **Azure Guest Configuration** | `guest-configuration` | In-guest OS state via existing Azure/Arc agents | Depends on deployed packages and collected reports | 85 |
 | Microsoft Defender for Cloud | `defender` | Cloud-plane CSPM posture | thin slice | 50 |
 | Azure Policy | `azure-policy` | Cloud-plane resource configuration | thin slice | 40 |
 | Azure Resource Graph / ARM | `resource-graph` | Inventory / metadata only | none (inventory) | 20 |
 
-**Why Guest Configuration is required for full coverage.** Azure Policy and
+**Why in-guest evidence is necessary.** Azure Policy and
 Defender for Cloud observe only the cloud control plane — they can answer a small
 set of high-level controls (MFA, disk encryption, anti-malware presence, network
 exposure) but **cannot read in-guest OS settings**, which are the bulk of any
-STIG. To raise coverage from ~5–15% to ~80–90% you must deploy an in-guest
-source. Azure Guest Configuration is the recommended fleet-wide option (it also
-covers Azure Arc machines); the PowerSTIG/SCAP Run Command path is the
-alternative. The remaining ~10–20% are pure `Manual` checks (documentation,
-physical, procedural) that have no automated check by design.
+STIG. Guest Configuration packages and PowerSTIG/SCAP Run Command assessments can
+provide guest evidence, but no fixed percentage is guaranteed. Missing automation,
+unsupported releases, scanner errors, and genuinely procedural checks must be
+distinguished. An unanswered technical rule must not be described as a manual
+question merely because the current integration cannot check it.
 
 The scan orchestrator pulls Guest Configuration compliance automatically during a
 scan. Set `GUEST_CONFIG_INGEST=off` to skip it (e.g. in environments where GC is
-not deployed); the scan then degrades gracefully to control-plane-only data.
+not deployed). This leaves an evidence gap, not equivalent STIG coverage. The
+current comprehensive-scan Guest Configuration ingestion uses the native VM report
+API only; it does not yet collect Arc assignment reports.
+
+---
+
+### How the compliance score is calculated
+
+Current machine, inventory, hierarchy, resource-group and pool scores use the
+definition in [`complianceScore.ts`](backend/src/services/complianceScore.ts).
+Historical snapshots retain the evidence and calculations recorded at their capture time.
+
+```text
+score = Not a Finding ÷ (Open + Not a Finding + Not Reviewed + Not Evaluated)
+```
+
+| Count | Meaning |
+|---|---|
+| **Open** | A source reported the rule as failing. |
+| **Not a Finding** | A source (or a reviewer) reported the rule as passing. |
+| **Not Applicable** | Reported N/A. **Excluded** from the denominator. |
+| **Not Reviewed** | A result exists but carries no verdict: scanner error/skipped/unknown, or never reviewed. |
+| **Not Evaluated** | The required active benchmark expects the rule, but the machine has **no result for that release**. Counts against the score, including rules the installed scanner cannot execute. |
+| **Out of scope** | A stored result outside the required active release, including older-release evidence. Retained as historical evidence, but **not scored**. |
+
+Rules to be aware of:
+
+- **Never rounded up.** Percentages are truncated to one decimal, so 99.96% shows as
+  99.9%. **100% appears only when every scored rule is Not a Finding.** Averages
+  across machines follow the same rule.
+- **The denominator is the benchmark, not whatever happened to be stored.** The
+  expected rule set is every rule in the newest active imported OS benchmark for the machine's
+  OS (see [Supported operating systems](#supported-operating-systems--scanners)).
+  Only evidence linked to that release counts. An older-release pass cannot satisfy
+  a current-release rule, even when its V-ID has not changed.
+- **Unknown coverage is flagged and capped.** If no applicable benchmark can be resolved
+  (OS metadata cannot be matched, or an active benchmark is not imported), only stored
+  findings can be counted. The machine page shows a warning and the score is capped at
+  99.9% because the full rule set is unknown.
+  Arc connectivity and scanner support do not determine the required denominator.
+  Database errors or an active release with no imported controls fail explicitly.
+- **The machine page shows the evidence mix** — how many results came from in-guest
+  scanners, from manual answers, or from Azure Policy/Defender only — so a high score
+  backed mostly by cloud-plane signals is visible as such.
+- **Manual-check rules** that nothing has answered are *Not Evaluated* until a reviewer
+  answers them (per machine, or once for a pool/platform — see
+  [Manual answers](#manual-answers-answer-once-for-a-pool-or-platform)).
+
+`GET /api/machines/:id` returns these counts in `summary` (`open`, `notAFinding`,
+`notApplicable`, `notReviewed`, `notEvaluated`, `outOfScope`, `expectedRules`,
+`scoredRules`, `scoreBasis`, `evidence`, `bySource`, `complianceScore`).
+It also returns `benchmarks`, `missingControls`, and `historicalFindings`.
+The machine page can list missing rule IDs, titles, severities and check procedures.
+
+### Agentless monitoring and overview drilldowns
+
+The application does not deploy an additional host monitoring component. It uses
+existing Azure/Arc management and scanner execution paths. Monitoring is a **pull
+model**, not a stream of every guest configuration change.
+
+- The overview refreshes database-backed data every 30 seconds and immediately
+  requests a refresh after a manually triggered comprehensive scan. This does
+  **not** trigger Azure collection or remote scans every 30 seconds.
+- Overview cards link to server-filtered, paginated inventory for below-80% hosts,
+  open CAT I/II/III findings, missing current-release results, unknown coverage, and
+  offline/unknown hosts. Selecting a host preserves the finding severity/status.
+  Tenant tiles scope the Cloud Explorer; pool tiles open the selected pool.
+- The overview exposes the backend scan policy, its next run and last error.
+  Disabled backend scheduling is explicitly warned about; external Function
+  schedules are independent and are not inferred to be enabled.
+- Detection latency includes the source's evaluation/reporting interval, time
+  until the next collection or remote assessment, assessment duration, and UI
+  refresh. Guest changes generally are not Azure Resource Manager change events.
+- A machine's `lastScanDate` is a collection/assessment attempt timestamp, not
+  proof that every rule was successfully and recently assessed.
+
+**Remaining monitoring gaps:** automatic PowerSTIG/SCC/OpenSCAP release discovery,
+compatibility validation and promotion; runnable Linux SCAP content/profile
+selection; Arc Guest Configuration report collection; cross-tenant onboarding and
+permission coverage verification; per-rule freshness and drift history. Existing
+source-fidelity precedence can also retain older stronger evidence over a newer
+weaker-source observation. A high displayed score is not a guarantee that these
+gaps have been resolved. Cloud-control mappings, especially transitive CCI/NIST
+mappings, are related posture evidence rather than proof the STIG check ran.
+
+---
+
+### Supported operating systems & scanners
+
+Automatic assessment is limited to **operating-system STIGs** on the platforms below.
+Application, browser, database, and network-device STIGs are not assessed (see
+"Still gaps" below).
+
+**Windows — PowerSTIG 4.30.0** (pinned; Azure VM or Arc, via Run Command). The versions
+below are the DISA releases included in the package and declared as audit targets.
+Package content is not runtime certification on every host. They are defined in
+[`powerStigSupport.ts`](backend/src/scanning/powerStigSupport.ts).
+
+| Operating system | DISA STIG releases assessed |
+|---|---|
+| Windows 10 | V3R5, V3R6 |
+| Windows 11 | V2R6, V2R7 |
+| Windows Server 2016 | V2R9, V2R10 |
+| Windows Server 2019 | V3R7, V3R8 |
+| Windows Server 2022 | V2R7, V2R8 |
+| Windows Server 2025 | V1R1 |
+| Windows Server 2012 / 2012 R2 | **Not supported by this PowerSTIG package**. Imported applicable OS rules still count as required; without a matching active import, coverage is unknown. |
+
+- A newer DISA release (for example Windows 10 V3R7) can be imported and reviewed, but
+  remote PowerSTIG assessment remains limited to releases in this table. The
+  **required score baseline follows the newest active imported release**, not the
+  scanner table; current-release rules without results lower the score.
+- Member-server vs domain-controller rules are chosen from the imported benchmark's
+  identity. A combined Windows Server benchmark is audited with the member-server role;
+  DC-specific rules are only assessed when the imported benchmark identifies itself as
+  a domain-controller benchmark.
+
+**Linux — OpenSCAP via Azure Arc Run Command.**
+
+| Requirement | Detail |
+|---|---|
+| Connectivity | The host must be **Azure Arc-connected**. Linux Azure VMs that are not Arc-enabled are not assessed. |
+| Distributions | Ubuntu, RHEL / Red Hat, CentOS, SUSE. The distribution **and major release** must match the imported benchmark (for example an Ubuntu 22.04 host is only matched to an Ubuntu 22.04 benchmark). |
+| Releases covered | Whatever active DISA OS benchmarks you have imported — this is driven by DISA content, **not** by OpenSCAP or PowerSTIG releases. Activating a new DISA release (see the automatic content lifecycle above) makes it applicable. |
+| OpenSCAP version | `oscap` is installed from the host's own package repository at scan time. It is **not pinned or tracked** by this app. |
+
+> **Known limitation — Linux results.** The imported DISA benchmark is *manual*
+> XCCDF content: its profiles are `MAC-1/2/3_*` and its checks are manual-check
+> references, not automated OVAL. The runner evaluates it with the profile ID
+> `xccdf_mil.disa.stig_profile_CAT_I_II_III`, which does not exist in that content, so
+> an `oscap` run against it cannot be relied on to produce automated rule results.
+> Until the Linux path is reworked to evaluate SCAP content (for example the DISA SCAP
+> benchmark or `scap-security-guide`), treat Linux machine scores as **unverified**;
+> unanswered rules show as *Not Evaluated* (or *Not Reviewed*) and lower the score rather than inflating it.
+> Missing ARF output, scanner exit codes other than 0/2, absent profiles and results
+> with no matching rules now fail explicitly. Results are scoped to the selected
+> release; these safeguards do not supply the missing automated content.
+
+#### Keeping scanner support current
+
+The table below describes **current behavior**, not the intended unattended update
+lifecycle. Automatic scanner adoption still needs source verification, compatibility
+tests, safe promotion/rollback, and reassessment; scanner updates execute privileged
+code on hosts and must not be implemented as an unchecked "install latest".
+
+| Component | Updated automatically? | How it is updated |
+|---|---|---|
+| DISA STIG content (benchmarks, versions, rules) | Detected automatically; **activated on approval** | Quarterly lifecycle above. Activation changes the required score baseline immediately, independently of scanner support. |
+| **PowerSTIG module and the supported-version table** | **No** | Update the app (below). |
+| OpenSCAP (`oscap`) | No — host package manager | Patch the host; the app does not manage it. |
+| The dashboard itself | Optional | **Settings → Updates** (notify / approve / auto). |
+
+To adopt a new PowerSTIG release:
+
+1. Set `POWERSTIG_MODULE_VERSION` and update `POWERSTIG_SUPPORTED_STIGS` in
+   [`powerStigSupport.ts`](backend/src/scanning/powerStigSupport.ts) from the new
+   package's `StigData/Archive/<OS>/*_Manual-xccdf.xml` files.
+2. Update the package URL default in `infra/main.bicep`, `infra/main.parameters.json`,
+   and `infra/azuredeploy.json`, and the version in this README.
+3. Run the backend tests. `powerStigSupport.test.ts` fails if the infra defaults or
+   this README no longer match the pinned version.
+4. Update the Windows table above, then deploy. Preinstall the module on hosts if
+   `POWERSTIG_ALLOW_INSTALL=false`.
 
 ---
 
@@ -639,16 +847,116 @@ can be authored once at a broader **scope** and inherited:
 | Scope | Applies to | Authored from |
 |---|---|---|
 | **Machine** | one machine's finding | machine detail → **Edit** finding → *This machine only* |
-| **Pool** | every machine in an [Asset Pool](#using-the-dashboard) (role group) | finding editor → *Apply to all machines in a pool* |
+| **Pool / hierarchy scope** | every machine in a scope and its descendants | **Assessment Hierarchy** → open scope → **Inherited assessments**, or machine finding editor |
 | **Platform** | every machine on a derived platform (`azure`, `arc`, `arc-<cloud>`) | finding editor → *Apply to all machines on platform* |
 
-Precedence is **machine > pool > platform > automated**: a more specific answer
+Precedence is **machine > child scope > ancestor scope > platform > automated**: a more specific answer
 is never overwritten by a broader one. The broader answers are stored in
 `manual_answers` (source of truth) and **applied** onto member findings, so:
 
 - newly-discovered machines automatically inherit applicable answers on their
   next scan ([`reapplyAllForMachine`](backend/src/services/manualAnswers.ts)), and
 - editing one answer re-propagates to every member.
+
+#### Domain/GPO assessment inheritance
+
+Open **Assessment Hierarchy** and use **New Scope** to create your tree, for
+example:
+
+```text
+Cloud
+  Azure
+    corp.example.mil (Active Directory Domain)
+      Windows
+        Server 2022
+          Member Servers
+```
+
+Select the parent while creating or editing each scope. Add machines at the
+appropriate leaf; they automatically belong to its ancestors. You can also
+enable **Tag-matched membership**, for example
+`{"adDomain":"corp.example.mil","serverRole":"member"}`. Tag keys and values
+must match inventory exactly. Explicit members are additive. A child scope's
+membership places its machines in every ancestor regardless of an ancestor's
+own tag selector, so configure the tree deliberately. Domain, OU, GPO security
+filtering and WMI-filter applicability are **not** discovered or proven by this
+configuration.
+
+After verifying a GPO, open the domain scope:
+
+1. Find the exact STIG rule and release.
+2. Select **Not a Finding (remediated / verified)**, or another assessment status.
+3. Enter Finding Details with the GPO GUID/name, validated settings, actual
+   applicability, verification date, and evidence reference. Comments and
+   Finding Details are stored separately.
+4. Choose **Preview descendant changes**. Compare each host's old/new status
+   and evidence, including preserved exceptions and missing results.
+5. Acknowledge the scope and choose **Save and apply inherited assessment**.
+
+This records a human assessment; it does not deploy a GPO, verify that it
+applied, or automatically pass unrelated rules. Matching uses the exact
+release-specific control ID, not only a V-number. A missing finding is shown
+but is not manufactured as a passing result. Once a matching finding exists,
+future explicit/tag-matched descendants inherit on scan. Both comprehensive
+scans and successful queued STIG reassessments reapply shared answers.
+
+Child answers and machine-specific answers remain exceptions, even when the
+ancestor answer is edited. In the machine finding editor, **Use inherited
+answer** removes a machine exception; without an applicable shared answer it
+becomes **Not Reviewed**. Conflicting answers from unrelated overlapping scopes
+are rejected rather than resolved by arbitrary ordering. Use a machine
+exception or correct the overlapping membership to resolve them.
+
+Membership, parent, and answer changes reconcile affected inheritance
+transactionally. Removing an answer falls back to the next applicable shared
+answer, or the original saved per-host result. Original results retain their
+original review dates; they are not fresh scan evidence. Older inherited
+findings without a saved baseline become **Not Reviewed** when withdrawn.
+Scopes with active children cannot be archived until their children are moved
+or archived. A changed target/answer invalidates a preview; it must be refreshed
+before applying. Confirmed domain assessments are audited with per-target
+before/after values and author identity.
+
+Hierarchy administration requires global `collection:manage`; shared-answer
+authoring requires global `findings:write`, and hierarchy browsing requires
+global `dashboard:read`. Collection-only grants do not authorize a persistent
+rule that might affect future machines outside that collection. This feature
+requires the real PostgreSQL-backed application; demo mode returns an explicit
+unavailable error rather than simulating persistence. Apply the
+`AssessmentHierarchy1700000022000` migration through the normal application
+startup/migration process before using it.
+
+##### Live PostgreSQL validation
+
+The repeatable [integration suite](backend/tests/integration/assessmentHierarchy.postgres.test.ts)
+has been validated against PostgreSQL **16.16**, using real TypeORM repositories,
+transactions, compliance updates, and database-backed audit records. It covers
+populated-schema migration and metadata-created schema migration bookkeeping,
+exactly 20 descendants out of 30 hosts, persistence after reconnect, child and
+machine exceptions (including duplicate scanner rows), future tag-matched hosts,
+branch reparenting, fallback, rollback, real row locks, and concurrent/stale
+preview commits. API tests use a synthetic administrator; they do not validate
+Entra authentication or real GPO applicability.
+
+Create a **disposable** database named exactly `stig_hierarchy_validation` on a
+test PostgreSQL instance, with a test account allowed to create schemas and the
+`pgcrypto` extension. Never supply application or production database credentials.
+From the repository root, run in PowerShell:
+
+```powershell
+$env:HIERARCHY_TEST_DATABASE_URL = 'postgresql://TEST_USER:TEST_PASSWORD@127.0.0.1:5432/stig_hierarchy_validation'
+npm run test:hierarchy:postgres --workspace=backend
+Remove-Item Env:HIERARCHY_TEST_DATABASE_URL
+```
+
+Replace the connection placeholders with your disposable instance's settings.
+The dedicated command fails without the URL; the suite rejects any other
+database name before connecting. Each test creates and drops only its own
+randomized `hierarchy_test_*` schema and closes its connections. The database
+itself is not dropped. Ordinary Jest runs skip these tests when the URL is unset.
+No additional test framework or deployment is required. Without a matching
+imported benchmark, the synthetic hosts intentionally retain the normal 99.9%
+unknown-coverage score cap, even when all stored findings are Not a Finding.
 
 Platforms are derived with no data entry: native Azure VMs are `azure`; Azure
 Arc-connected servers (which can run on-prem, AWS, or GCP and still report
@@ -661,17 +969,143 @@ API:
 GET    /api/pools                                  list pools (+ member/answer counts)
 POST   /api/pools                                  create a pool
 GET    /api/pools/:id                              pool detail + members
+PATCH  /api/pools/:id                              edit scope, parent or tag selector
 POST   /api/pools/:id/members                      add machines
 DELETE /api/pools/:id/members/:machineId           remove a machine
 PUT    /api/pools/:id/answers/:controlId           upsert + apply a pool answer
+POST   /api/pools/:id/assessment-preview           preview exact rule on descendants
+POST   /api/pools/:id/assessments                  commit confirmed preview (previewHash required)
+DELETE /api/pools/:id/answers/:controlId           withdraw answer and resolve fallback
 GET    /api/pools/platforms                         list platforms (+ counts)
 PUT    /api/pools/platforms/:platform/answers/:controlId   upsert + apply a platform answer
 ```
 
-Pool administration requires `collection:manage`; authoring answers requires
-`findings:write`.
+Machine exceptions can resume inheritance with
+`DELETE /api/machines/:machineId/findings/:findingId/manual-answer`, subject to
+that machine's `findings:write` permission.
 
 ---
+
+## Experimental cross-checklist CKLB assessment
+
+The [workspace](frontend/src/pages/ChecklistWorkspacePage.tsx) at `/checklists`
+implements **one-time, explicitly selected checklist edits**, separately from
+[ongoing domain/GPO inheritance](#domaingpo-assessment-inheritance).
+It does not remediate hosts, verify GPO applicability, link imported hosts to
+inventory, or change scanner findings. Scans and hierarchy answers do not update
+imported CKLBs, and future imports never inherit an earlier batch.
+
+### Enable only in an approved assessment boundary
+
+- Requires a real PostgreSQL database with the normal application migrations,
+  including [imported-checklist storage](backend/src/database/migrations/1700000023000-ImportedChecklists.ts).
+  Demo/mock mode explicitly refuses persistent authoring.
+- Set `CKLB_WORKSPACE_ENABLED=true` on **both** backend and frontend container
+  runtime. For a local frontend build/dev server use
+  `VITE_CKLB_WORKSPACE_ENABLED=true`. Flags default to disabled; enabling only
+  the UI does not enable the backend.
+- Import/edit requires `findings:write`, reading requires `dashboard:read`,
+  and download requires `export:generate`, for **every** affected checklist.
+  At import, deliberately choose one writable collection, or global-only
+  storage requiring global permission. That boundary is immutable; matching
+  a hostname never grants access through an inventory collection.
+- Original source documents, assessment history, and audit records are retained
+  indefinitely by this workflow. There is no deletion/retention automation.
+  Confirm permitted storage, access, backups, and retention before importing
+  real ATO data; an experimental flag is not approval to move assessment data.
+
+### Operator workflow
+
+1. Select UTF-8 CKLB files, choose the access boundary, and preview per-file
+   diagnostics before confirming source retention and import. Invalid imports
+   commit nothing. Byte-identical files are reused within the same boundary;
+   changed files remain separate documents rather than replacing reviewed work.
+2. Choose an exact benchmark/release and rule. Compare each source checklist's
+   host, status, Finding Details, Comments, and assessment provenance. Multiple
+   documents for the same hostname remain distinct.
+3. Explicitly select the checklist-rule instances receiving a common decision.
+   Selection starts empty and persists across pages/filters; a visible tray
+   lists every selected checklist. Changing the exact rule clears assessment
+   selection. Inventory/pool filters and automatic inventory linkage are not
+   implemented in this workspace.
+4. Enter status/evidence once and provide a rationale. Each evidence field has
+   explicit **leave unchanged** or **replace** intent; an empty replacement
+   clears it. Preview the exact before/after values and acknowledge overwriting
+   reviewed answers before committing.
+5. A stale or unauthorized target rejects the whole batch. Network retries use
+   the same request ID without duplicating history. History offers guarded,
+   all-or-nothing undo; later edits prevent undo rather than losing newer work.
+6. Download one checklist or explicitly select documents for a ZIP of separate
+   CKLBs. Export selection also persists across pages with a complete selection
+   tray. Unique filenames and a manifest identify sources, revisions, hashes,
+   and relevant batches. Review every result in STIG Viewer 3 before submission.
+
+The [parser/serializer](backend/src/checklists/cklb.ts) retains immutable original
+UTF-8 source text, UUIDs, target data, multi-STIG layout, rule order, and unknown
+properties. Only status, Comments, and Finding Details receive overlays.
+Unchanged assessment states export the original bytes, including after undo.
+Import, assessment, undo, and export audits persist in the same database
+transaction: **audit failure fails the operation**, rather than reporting success
+without its required record. Integrity/serialization failure cannot produce a
+partially successful export. Checklist responses use `Cache-Control: no-store`.
+
+### Limits and compatibility gate
+
+- Import: **100 files**, **10 MiB per file**, **100 MiB total**, measured in UTF-8
+  bytes. ZIP: at most **100 documents / 100 MiB** of rendered CKLB content.
+  Assessment: at most **1,000 explicit rule instances**.
+- Replacement text: **100,000 characters per field**; nonempty rationale:
+  **10,000 characters**. JSON transport permits up to 210 MiB for imports
+  because escaping expands source text; non-upload bodies allow 2 MiB.
+- Structural baseline: public Navy-maintained
+  [CKLB parser fixtures](https://github.com/NUWCDIVNPT/stig-manager-client-modules/tree/main/test-files/parsers/cklb)
+  and independently authored synthetic fixtures, not the existing eMASS generator.
+  The parser accepts absent legacy `cklb_version` or explicit `"1.0"`.
+  Unsupported versions, malformed/duplicate identities or JSON keys, inconsistent
+  rule counts, unsafe numbers, excessive nesting, invalid UTF-8, NUL, and unpaired
+  Unicode surrogates fail explicitly rather than being silently rewritten.
+- **Actual SCC/STIG Viewer 3 versions are not certified.** Before removing the
+  experimental gate, use approved actual SCC output to import, edit, export,
+  open without repair prompts, inspect each selected/unselected result, save,
+  and reopen in the agreed Viewer version. Automated structural tests do not
+  satisfy that acceptance gate. Existing CKL/JSON/CSV and eMASS exports are unchanged.
+
+### Repeatable CKLB validation
+
+Use a disposable PostgreSQL database named exactly `stig_checklist_validation`
+with a test account allowed to create schemas and `pgcrypto`. Never use application
+or production credentials. From the repository root:
+
+```powershell
+$env:CKLB_TEST_DATABASE_URL = 'postgresql://<test-user>:<test-password>@127.0.0.1:5432/stig_checklist_validation'
+npm run test:checklists:postgres --workspace=backend
+Remove-Item Env:CKLB_TEST_DATABASE_URL
+```
+
+The [live integration suite](backend/tests/integration/checklistWorkspace.postgres.test.ts)
+rejects other database names before connecting. Its dedicated command requires
+the URL; ordinary Jest skips the suite without it. Tests create/drop only their
+randomized `cklb_test_*` schemas, close connections, and do not drop the database.
+Coverage includes exactly 20 of 30 selected hosts, no changes to future imports,
+byte-limit boundaries, scope authorization, stale/idempotent/concurrent commits,
+real row locks, audit rollback, reconnect persistence, undo, and complete ZIP
+content/hash validation.
+
+One local PostgreSQL 16.16 synthetic run on Windows (AMD Ryzen AI 7 PRO 350,
+16 logical processors) imported **100 documents x 500 rules = 50,000 rules** in
+8,214 ms, compared 20 rows in 16 ms, previewed/committed 20 targets in 945 ms,
+and exported all 100 CKLBs plus a manifest in 5,003 ms. These are development
+observations, **not production latency guarantees or agreed SLAs**.
+
+The [Chromium contracts](e2e/tests/checklistWorkspace.spec.ts) use synthetic API
+responses, not actual SCC/Viewer acceptance. Against a frontend dev server with
+the UI flag enabled:
+
+```powershell
+$env:E2E_BASE_URL = 'http://127.0.0.1:5174'
+Set-Location e2e
+npx playwright test checklistWorkspace.spec.ts assessmentHierarchy.spec.ts --project=chromium --workers=1
+```
 
 ## Using the dashboard
 
@@ -685,7 +1119,8 @@ After signing in, the left rail groups every page into three sections.
 | **Cloud Explorer**    | `/explorer`      | Azure-portal-style tree of management group → subscription → resource group → machine. Click any node for its filtered findings. |
 | **Machine Inventory** | `/inventory`     | Sortable / filterable table of every Azure + Arc machine. Click a row for the machine detail view (per-control status, comments, scan history, remediation actions). |
 | **Resource Groups**   | `/groups/all`    | Group-level rollup with per-group compliance score and open CAT I count. |
-| **Asset Pools**       | `/pools`         | Group machines by role (Domain Controllers, Web Servers, Build Servers…) so a manual STIG answer is authored **once** and inherited by every member. Also lists derived platforms. |
+| **Assessment Hierarchy** | `/pools`      | Nest cloud/domain/OU/OS/role scopes, configure explicit or tag membership, and preview/apply one assessment to descendants while preserving lower-level exceptions. Also lists derived platforms. |
+| **Cross-checklist Assessment (experimental)** | `/checklists` | Import CKLBs, compare exact rules, apply one-time answers to explicit selections, inspect history/undo, and export individual CKLBs. Requires both feature flags and PostgreSQL. |
 
 ### Reporting
 
@@ -899,6 +1334,10 @@ npm run migration:revert
 
 ## Running tests
 
+Database-backed opt-in suites: [hierarchy validation](#live-postgresql-validation)
+and [CKLB validation](#repeatable-cklb-validation). Both require dedicated disposable
+databases and are skipped by ordinary Jest runs without their respective URLs.
+
 ```bash
 # Unit + integration tests (MOCK_MODE automatically set by jest setup)
 cd backend && npm test
@@ -981,9 +1420,41 @@ Key endpoints:
 
 Full spec: [backend/openapi.yaml](backend/openapi.yaml)
 
+Experimental CKLB endpoints are documented here; they are not yet included in
+the OpenAPI spec. All require authentication and per-document permissions:
+
+```http
+GET    /api/checklists/config                   feature/readiness/limits/writable boundaries
+POST   /api/checklists/import-preview           validate files and preview import
+POST   /api/checklists/imports                  confirm import (previewHash required)
+GET    /api/checklists                          paginated library
+GET    /api/checklists/groups                   benchmark/release groups
+GET    /api/checklists/rules                     exact rule search within a benchmarkKey
+GET    /api/checklists/targets                   paginated comparison for a ruleKey
+POST   /api/checklists/assessment-preview       preview explicit rule-instance IDs
+POST   /api/checklists/assessments               confirm preview with stable requestId
+GET    /api/checklists/batches                   authorized history and undo availability
+POST   /api/checklists/batches/:id/undo          guarded confirmed undo
+POST   /api/checklists/exports                  explicit documents as individual CKLB or ZIP
+GET    /api/checklists/:id/download             individual CKLB
+```
+
+`ruleIds` are stored rule-instance UUIDs, **not** public V/SV identifiers.
+Disabled authoring routes return `FEATURE_DISABLED` (404); demo/uninitialized
+storage returns `DATABASE_REQUIRED` (503). See the
+[router](backend/src/routes/checklists.ts) and
+[typed input schemas](backend/src/checklists/workspace.ts) for request shapes.
+
 ---
 
 ## Export formats
+
+### Imported CKLB round-trip (experimental)
+
+Use the [cross-checklist workspace](#experimental-cross-checklist-cklb-assessment)
+for individual CKLB or ZIP downloads from immutable imported sources plus approved
+assessment overlays. This is distinct from generated inventory exports and the
+existing eMASS CKLB generator; actual SCC/Viewer acceptance remains outstanding.
 
 ### STIG Viewer Checklist (`.ckl`)
 

@@ -36,6 +36,14 @@ export class FindingEntity {
   @Column({ type: 'varchar', nullable: true }) manualAnswerScope!: 'machine' | 'pool' | 'platform' | null;
   /** AssetPool id or platform key the inherited answer came from (null for machine/auto). */
   @Column({ type: 'varchar', nullable: true }) manualAnswerScopeId!: string | null;
+  /** Original result retained while a shared answer is materialized. */
+  @Column({ type: 'jsonb', nullable: true }) inheritedAnswerBaseline!: {
+    status: string;
+    comments: string;
+    findingDetails: string;
+    sourceType: string;
+    reviewedAt: string | null;
+  } | null;
   /** Raw evidence payload from Azure (policy evaluation result, Defender alert, etc.) */
   @Column({ type: 'jsonb', nullable: true }) evidence!: Record<string, any>;
   /**

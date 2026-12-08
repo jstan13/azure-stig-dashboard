@@ -46,15 +46,75 @@ describe('STIG detail routes', () => {
     process.env.MOCK_MODE = 'true';
   });
 
-  it('reports automatic assessment support in mock benchmark details', async () => {
+  it('does not advertise scanner support just because a benchmark is an OS STIG', async () => {
     process.env.MOCK_MODE = 'true';
     const app = buildApp();
 
     const osResponse = await request(app).get('/api/stigs/Windows_Server_2022_STIG');
     const browserResponse = await request(app).get('/api/stigs/MS_Edge_STIG');
 
-    expect(osResponse.body.automaticAssessmentSupported).toBe(true);
+    expect(osResponse.body.automaticAssessmentSupported).toBe(false);
+    expect(osResponse.body.assessmentUnsupportedReason).toContain('V2R2');
     expect(browserResponse.body.automaticAssessmentSupported).toBe(false);
+  });
+
+  it('reports explicit mock lifecycle health without pretending to have checked DISA', async () => {
+    process.env.MOCK_MODE = 'true';
+    const response = await request(buildApp()).get('/api/stigs/update-health');
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ lastCheck: null, releases: {}, assessments: {}, mock: true });
+    expect(typeof response.body.autoImport).toBe('boolean');
+  });
+
+  it('validates job status filters before returning a successful response', async () => {
+    process.env.MOCK_MODE = 'true';
+    expect((await request(buildApp()).get('/api/stigs/assessment-jobs?status=invalid')).status).toBe(400);
+    const response = await request(buildApp()).get('/api/stigs/assessment-jobs?status=blocked&page=2');
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ data: [], total: 0, page: 2 });
+  });
+
+  it('returns durable release/assessment counts and a sanitized latest check', async () => {
+    const counts = (rows: Array<{ status: string; count: string }>) => {
+      const builder = {
+        select: jest.fn().mockReturnThis(), addSelect: jest.fn().mockReturnThis(),
+        groupBy: jest.fn().mockReturnThis(), getRawMany: jest.fn().mockResolvedValue(rows),
+      };
+      return { createQueryBuilder: jest.fn().mockReturnValue(builder) };
+    };
+    getRepository.mockImplementation((entity) => {
+      if (entity.name === 'AuditLogEntity') return {
+        findOne: jest.fn().mockResolvedValue({ result: 'Error', timestamp: new Date(), details: { errors: ['Catalog unavailable'] }, actor: 'private actor' }),
+      };
+      if (entity.name === 'StigReleaseCandidateEntity') return counts([{ status: 'failed', count: '1' }]);
+      if (entity.name === 'StigAssessmentJobEntity') return counts([{ status: 'blocked', count: '3' }]);
+      throw new Error('Unexpected repository');
+    });
+    const response = await request(buildApp()).get('/api/stigs/update-health');
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      releases: { failed: 1 }, assessments: { blocked: 3 }, lastCheck: { result: 'Error', details: { errors: ['Catalog unavailable'] } },
+    });
+    expect(response.body.lastCheck.actor).toBeUndefined();
+  });
+
+  it('returns a paginated filtered queue with machine and required-release context', async () => {
+    const repo = {
+      findAndCount: jest.fn().mockResolvedValue([[
+        {
+          id: 'job', machineId: 'machine', machine: { name: 'host' },
+          version: { version: 'V2R9', benchmark: { benchmarkId: 'Windows_Server_2022_STIG', title: 'Windows Server 2022 STIG' } },
+          status: 'blocked', attempts: 0, errorMessage: 'Scanner incompatible', nextAttemptAt: new Date(),
+        },
+      ], 51]),
+    };
+    getRepository.mockReturnValue(repo);
+    const response = await request(buildApp()).get('/api/stigs/assessment-jobs?status=blocked&page=2&pageSize=25');
+    expect(response.status).toBe(200);
+    expect(repo.findAndCount).toHaveBeenCalledWith(expect.objectContaining({ where: { status: 'blocked' }, skip: 25, take: 25 }));
+    expect(response.body).toMatchObject({
+      total: 51, page: 2, data: [{ machineName: 'host', machineId: 'machine', version: 'V2R9', status: 'blocked' }],
+    });
   });
 
   it('queries version history using the benchmark UUID', async () => {

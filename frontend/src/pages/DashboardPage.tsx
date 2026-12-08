@@ -11,7 +11,7 @@
  * an operator can click any tile to drill into the Cloud Explorer or a
  * specific machine.
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Stack, Text, Spinner, SpinnerSize, MessageBar, MessageBarType,
@@ -25,16 +25,19 @@ import { api } from '../hooks/useApi';
 import ComplianceDonut from '../components/ComplianceDonut';
 import ComplianceBadge from '../components/ComplianceBadge';
 import SeverityHeatmap from '../components/SeverityHeatmap';
-import type { Scan } from '../types';
+import StigUpdateHealth from '../components/StigUpdateHealth';
+import type { Machine, Scan } from '../types';
 
 interface Rollup {
   total: number; open: number;
   catIOpen: number; catIIOpen: number; catIIIOpen: number;
   notAFinding: number; notApplicable: number; notReviewed: number;
+  notEvaluated: number;
 }
 interface Kpis {
   tenantCount: number; subscriptionCount: number; resourceGroupCount: number;
   machineCount: number; avgComplianceScore: number; machinesBelow80: number;
+  machinesNotEvaluated: number; machinesUnknownCoverage: number; machinesOffline: number;
   rollup: Rollup; lastScanAt: string | null;
 }
 interface TenantSummary {
@@ -45,53 +48,78 @@ interface PoolSummary {
   id: string; name: string; role?: string | null;
   memberCount: number; answerCount: number; avgScore: number; rollup: Rollup;
 }
+interface ScanSchedule {
+  enabled: boolean; frequency: string; nextRunAt: string | null;
+  lastStatus: string | null; lastError: string | null;
+}
 
 export default function DashboardPage() {
   const navigate = useNavigate();
   const [kpis,    setKpis]    = useState<Kpis | null>(null);
   const [tenants, setTenants] = useState<TenantSummary[]>([]);
   const [pools,   setPools]   = useState<PoolSummary[]>([]);
-  const [machines, setMachines] = useState<any[]>([]);
+  const [machines, setMachines] = useState<Machine[]>([]);
   const [scans,   setScans]   = useState<Scan[]>([]);
   const [loading, setLoading] = useState(true);
   const [error,   setError]   = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
+  const [schedule, setSchedule] = useState<ScanSchedule | null>(null);
+  const [refreshedAt, setRefreshedAt] = useState<Date | null>(null);
+  const [poolError, setPoolError] = useState<string | null>(null);
+  const refreshing = useRef<{ signal?: AbortSignal } | null>(null);
 
-  useEffect(() => {
-    (async () => {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+      if (refreshing.current && !refreshing.current.signal?.aborted) return;
+      const request = { signal };
+      refreshing.current = request;
       try {
-        const [kRes, hRes, mRes, sRes] = await Promise.all([
-          api.get<Kpis>('/api/hierarchy/kpis'),
-          api.get<{ tenants: TenantSummary[] }>('/api/hierarchy'),
-          api.get<{ data: any[] }>('/api/machines?pageSize=100'),
-          api.get<{ data: Scan[] }>('/api/scan?pageSize=10'),
+        const [kRes, hRes, mRes, sRes, scheduleRes] = await Promise.all([
+          api.get<Kpis>('/api/hierarchy/kpis', { signal }),
+          api.get<{ tenants: TenantSummary[] }>('/api/hierarchy', { signal }),
+          api.get<{ data: Machine[] }>('/api/machines?pageSize=100', { signal }),
+          api.get<{ data: Scan[] }>('/api/scan?pageSize=10', { signal }),
+          api.get<ScanSchedule>('/api/scan/schedule', { signal }),
         ]);
+        if (signal?.aborted) return;
         setKpis(kRes.data);
         setTenants(hRes.data.tenants);
         setMachines(mRes.data.data);
         setScans(sRes.data.data);
-        // Pools are optional — failures (e.g. mock mode) must not break the dashboard.
+        setSchedule(scheduleRes.data);
+        setRefreshedAt(new Date());
+        setError(null);
         try {
-          const pRes = await api.get<{ data: PoolSummary[] }>('/api/pools');
+          const pRes = await api.get<{ data: PoolSummary[] }>('/api/pools', { signal });
+          if (signal?.aborted) return;
           setPools(pRes.data.data);
-        } catch { /* pools unavailable — section simply hides */ }
-      } catch (e: any) {
-        setError(e?.message || 'Failed to load dashboard');
+          setPoolError(null);
+        } catch (e: unknown) {
+          if (!signal?.aborted) setPoolError(e instanceof Error ? e.message : 'Unable to refresh asset pools');
+        }
+      } catch (e: unknown) {
+        if (!signal?.aborted) setError(e instanceof Error ? e.message : 'Failed to refresh dashboard');
       } finally {
-        setLoading(false);
+        if (refreshing.current === request) refreshing.current = null;
+        if (!signal?.aborted) setLoading(false);
       }
-    })();
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refresh(controller.signal);
+    const timer = setInterval(() => { void refresh(controller.signal); }, 30_000);
+    return () => { clearInterval(timer); controller.abort(); };
+  }, [refresh]);
 
   async function triggerComprehensiveScan() {
     setScanning(true); setScanMessage(null);
     try {
       const res = await api.post('/api/scan/trigger', {});
       const assessments = res.data.assessments;
-      setScanMessage(
-        `OK Comprehensive scan complete (ID: ${res.data.scanId}; assessments ${assessments?.completed ?? 0}/${assessments?.attempted ?? 0})`,
-      );
+      const failed = assessments?.failed ?? 0;
+      setScanMessage(`${failed ? 'WARNING' : 'OK'} Comprehensive scan complete (ID: ${res.data.scanId}; assessments ${assessments?.completed ?? 0}/${assessments?.attempted ?? 0}; failed ${failed})`);
+      await refresh();
     } catch (e: any) {
       setScanMessage(`X Scan failed: ${e.message}`);
     } finally {
@@ -100,18 +128,34 @@ export default function DashboardPage() {
   }
 
   if (loading) return <Spinner size={SpinnerSize.large} label="Loading dashboard..." style={{ marginTop: 80 }} />;
-  if (error)   return <MessageBar messageBarType={MessageBarType.error}>{error}</MessageBar>;
+  if (error && !kpis) return <MessageBar messageBarType={MessageBarType.error}>{error}</MessageBar>;
   if (!kpis)   return null;
 
   const scanColumns: IColumn[] = [
     { key: 'type',    name: 'Type',          fieldName: 'scanType',     minWidth: 80 },
     { key: 'status',  name: 'Status',        fieldName: 'status',       minWidth: 80 },
     { key: 'open',    name: 'Open Findings', fieldName: 'openFindings', minWidth: 100 },
+    { key: 'machine', name: 'Machine', minWidth: 120, onRender: (item: Scan) => item.machineName
+      ? <a href={`/machines/${item.machineId}`}>{item.machineName}</a> : '-' },
+    { key: 'error', name: 'Scan error', fieldName: 'errorMessage', minWidth: 200, isResizable: true },
     { key: 'started', name: 'Started',       minWidth: 140, onRender: (item: Scan) => item.startedAt ? new Date(item.startedAt).toLocaleString() : '-' },
   ];
 
   return (
     <Stack tokens={{ childrenGap: 20 }}>
+      {error && <MessageBar messageBarType={MessageBarType.error}>Refresh failed; displayed data may be outdated: {error}</MessageBar>}
+      {poolError && <MessageBar messageBarType={MessageBarType.warning}>Asset pool refresh failed: {poolError}</MessageBar>}
+      {schedule && (
+        <MessageBar messageBarType={!schedule.enabled || schedule.lastStatus === 'failed' ? MessageBarType.warning : MessageBarType.info}>
+          Agentless monitoring: {schedule.enabled
+            ? `${schedule.frequency} backend scans; next scheduled run ${schedule.nextRunAt ? new Date(schedule.nextRunAt).toLocaleString() : 'unavailable'}.`
+            : 'Backend scheduled scanning is disabled. Manual scans or an independently configured external scheduler are required.'}
+          {' '}Azure/guest evaluation and collection delays still apply. Dashboard refreshes every 30 seconds
+          {refreshedAt && `; last successful refresh ${refreshedAt.toLocaleTimeString()}`}.
+          {schedule.lastError && ` Last scheduled scan error: ${schedule.lastError}`}
+          <DefaultButton text="Scan settings" onClick={() => navigate('/settings/scans')} />
+        </MessageBar>
+      )}
       {/* Header */}
       <Stack horizontal horizontalAlign="space-between" verticalAlign="center" wrap tokens={{ childrenGap: 8 }}>
         <Stack>
@@ -127,7 +171,7 @@ export default function DashboardPage() {
         <Stack horizontal tokens={{ childrenGap: 8 }} verticalAlign="center">
           {scanMessage && (
             <MessageBar
-              messageBarType={scanMessage.startsWith('OK') ? MessageBarType.success : MessageBarType.error}
+              messageBarType={scanMessage.startsWith('OK') ? MessageBarType.success : scanMessage.startsWith('WARNING') ? MessageBarType.warning : MessageBarType.error}
               styles={{ root: { maxWidth: 360 } }}
             >
               {scanMessage}
@@ -140,15 +184,20 @@ export default function DashboardPage() {
 
       {/* KPI strip */}
       <Stack horizontal tokens={{ childrenGap: 12 }} wrap>
-        <Kpi label="Avg compliance"     value={`${kpis.avgComplianceScore}%`} color={scoreColor(kpis.avgComplianceScore)} />
-        <Kpi label="Machines"            value={kpis.machineCount} />
-        <Kpi label="Below 80%"           value={kpis.machinesBelow80} color={kpis.machinesBelow80 > 0 ? '#a4262c' : '#107c10'} onClick={() => navigate('/inventory')} />
-        <Kpi label="CAT I open"          value={kpis.rollup.catIOpen}   color="#a4262c" />
-        <Kpi label="CAT II open"         value={kpis.rollup.catIIOpen}  color="#ca5010" />
-        <Kpi label="CAT III open"        value={kpis.rollup.catIIIOpen} color="#605e5c" />
+        <Kpi label="Avg compliance"     value={`${kpis.avgComplianceScore}%`} color={scoreColor(kpis.avgComplianceScore)} onClick={() => navigate('/inventory')} />
+        <Kpi label="Machines"            value={kpis.machineCount} onClick={() => navigate('/inventory')} />
+        <Kpi label="Below 80%"           value={kpis.machinesBelow80} color={kpis.machinesBelow80 > 0 ? '#a4262c' : '#107c10'} onClick={() => navigate('/inventory?belowScore=80')} />
+        <Kpi label="CAT I open"          value={kpis.rollup.catIOpen}   color="#a4262c" onClick={() => navigate('/inventory?findingStatus=open&severity=high')} />
+        <Kpi label="CAT II open"         value={kpis.rollup.catIIOpen}  color="#ca5010" onClick={() => navigate('/inventory?findingStatus=open&severity=medium')} />
+        <Kpi label="CAT III open"        value={kpis.rollup.catIIIOpen} color="#605e5c" onClick={() => navigate('/inventory?findingStatus=open&severity=low')} />
+        <Kpi label="Machines with missing results" value={kpis.machinesNotEvaluated} color="#835b00" onClick={() => navigate('/inventory?findingStatus=not_evaluated')} />
+        <Kpi label="Unknown coverage" value={kpis.machinesUnknownCoverage} color="#835b00" onClick={() => navigate('/inventory?attention=unknown')} />
+        <Kpi label="Offline / unknown state" value={kpis.machinesOffline} color="#835b00" onClick={() => navigate('/inventory?attention=offline')} />
         <Kpi label="Tenants"             value={kpis.tenantCount}        onClick={() => navigate('/explorer')} />
         <Kpi label="Subscriptions"       value={kpis.subscriptionCount}  onClick={() => navigate('/explorer')} />
       </Stack>
+
+      <StigUpdateHealth />
 
       {/* Tenant tiles */}
       <div style={{ background: '#fff', border: '1px solid #edebe9', borderRadius: 8, padding: 20 }}>
@@ -160,7 +209,7 @@ export default function DashboardPage() {
           {tenants.map((t) => (
             <button
               key={t.id}
-              onClick={() => navigate('/explorer')}
+              onClick={() => navigate(`/explorer?tenantId=${encodeURIComponent(t.id)}`)}
               style={{
                 background: '#fafafa', border: '1px solid #edebe9', borderRadius: 8,
                 padding: 16, minWidth: 260, textAlign: 'left', cursor: 'pointer',
@@ -198,7 +247,7 @@ export default function DashboardPage() {
             {pools.map((p) => (
               <button
                 key={p.id}
-                onClick={() => navigate('/pools')}
+                onClick={() => navigate(`/pools?poolId=${encodeURIComponent(p.id)}`)}
                 style={{
                   background: '#fafafa', border: '1px solid #edebe9', borderRadius: 8,
                   padding: 16, minWidth: 260, textAlign: 'left', cursor: 'pointer',
@@ -235,18 +284,21 @@ export default function DashboardPage() {
             notAFinding={kpis.rollup.notAFinding}
             notApplicable={kpis.rollup.notApplicable}
             notReviewed={kpis.rollup.notReviewed}
+            notEvaluated={kpis.rollup.notEvaluated}
             size={220}
           />
         </div>
         <div style={{ background: '#fff', border: '1px solid #edebe9', borderRadius: 8, padding: 20, flex: 1, minWidth: 300 }}>
           <Text variant="large" style={{ fontWeight: 600, display: 'block', marginBottom: 12 }}>Machine compliance</Text>
+          {kpis.machineCount > machines.length && <Text>Showing the first {machines.length} machines; use inventory for all {kpis.machineCount}.</Text>}
           <ResponsiveContainer width="100%" height={240}>
             <BarChart data={machines}>
               <CartesianGrid strokeDasharray="3 3" />
               <XAxis dataKey="name" tick={{ fontSize: 10 }} interval={0} angle={-25} textAnchor="end" height={70} />
               <YAxis domain={[0, 100]} tickFormatter={(v) => `${v}%`} />
               <Tooltip formatter={(v: any) => [`${v}%`, 'Score']} />
-              <Bar dataKey="complianceScore" name="Score" fill="#0078d4" radius={[4, 4, 0, 0]} />
+              <Bar dataKey="complianceScore" name="Score" fill="#0078d4" radius={[4, 4, 0, 0]}
+                cursor="pointer" onClick={(entry) => { if (entry.id) void navigate(`/machines/${entry.id}`); }} />
             </BarChart>
           </ResponsiveContainer>
         </div>

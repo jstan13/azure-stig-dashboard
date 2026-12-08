@@ -8,7 +8,7 @@
  *   2. Download the XCCDF content from DISA
  *   3. Run: oscap xccdf eval --profile stig --results-arf /tmp/arf.xml <content>
  *   4. Upload /tmp/arf.xml to Azure Blob Storage
- *   5. Store the blob URL in PowerStigResult for downstream parsing
+ *   5. Attach the blob URL to version-scoped rule evidence
  *
  * Called from scan orchestrator when machine.osType === 'Linux'.
  */
@@ -19,22 +19,14 @@ import { azureClientOptions, azureCredential } from '../connectors/azureClientOp
 import { DataSource } from 'typeorm';
 import { MachineEntity } from '../models/Machine';
 import { ScanEntity } from '../models/Scan';
-import { PowerStigResultEntity } from '../models/PowerStigResult';
 import { logger } from '../utils/logger';
 
 export interface OpenScapScanOptions {
   benchmarkXccdfUrl: string;
   profileName: string;
+  stigVersionId: string;
   dataStream?: string;
 }
-
-// Known STIG profiles per benchmark ID
-const STIG_PROFILES: Record<string, string> = {
-  'RHEL_9_STIG':  'xccdf_mil.disa.stig_profile_CAT_I_II_III',
-  'RHEL_8_STIG':  'xccdf_mil.disa.stig_profile_CAT_I_II_III',
-  'Ubuntu_20_STIG':'xccdf_mil.disa.stig_profile_CAT_I_II_III',
-  'Ubuntu_22_STIG':'xccdf_mil.disa.stig_profile_CAT_I_II_III',
-};
 
 export async function runOpenScapScan(
   machine: MachineEntity,
@@ -50,43 +42,32 @@ export async function runOpenScapScan(
   // Parse embedded ARF XML from the output (base64 encoded block between markers)
   const arfXml = extractArfFromOutput(runOutput);
   if (!arfXml) {
-    logger.warn(`[OpenSCAP] No ARF results extracted from ${machine.name}`);
-    return;
+    throw new Error(`OpenSCAP returned no ARF results for ${machine.name}`);
   }
 
   // Persist result XML to blob storage and record in DB
   const blobUrl = await uploadResultBlob(machine.name, scan.id, arfXml);
 
-  const repo = dataSource.getRepository(PowerStigResultEntity);
-  const result = repo.create({
-    machineId:    machine.id,
-    scanId:       scan.id,
-    benchmarkId:  opts.dataStream ?? 'linux-oscap',
-    rawJson:      { arfBlobUrl: blobUrl, arfXmlLength: arfXml.length },
-    scannedAt:    new Date(),
-    exitCode:     0,
-  } as any);
-  await repo.save(result);
-
   // Now parse findings
   const { parseScapResults } = await import('./scapResultParser');
-  await parseScapResults(arfXml, machine, scan, dataSource);
+  await parseScapResults(arfXml, machine, scan, dataSource, {
+    stigVersionId: opts.stigVersionId, arfBlobUrl: blobUrl,
+  });
 
   logger.info(`[OpenSCAP] Scan complete for ${machine.name}`);
 }
 
 // ─── Script builder ───────────────────────────────────────────────────────────
 
-function buildScapScript(opts: OpenScapScanOptions): string {
+export function buildScapScript(opts: OpenScapScanOptions): string {
   const { benchmarkXccdfUrl, profileName } = opts;
-  const contentPath = '/tmp/stig_content.zip';
-  const xccdfPath   = '/tmp/stig_xccdf.xml';
-  const arfPath     = '/tmp/stig_arf.xml';
+  const contentPath = '${WORK_DIR}/stig_content.zip';
+  const arfPath     = '${WORK_DIR}/stig_arf.xml';
 
   // ── Audit #10: validate inputs before composing the bash script ───────────
   // benchmarkXccdfUrl must be HTTPS, on a known DISA / NIST / mil host, and
   // contain no shell metacharacters.
-  const allowedHostPattern = /^https:\/\/(public\.cyber\.mil|ncp\.nist\.gov|csrc\.nist\.gov|dl\.dod\.cyber\.mil)\//;
+  const allowedHostPattern = /^https:\/\/(public\.cyber\.mil|www\.cyber\.mil|ncp\.nist\.gov|csrc\.nist\.gov|dl\.dod\.cyber\.mil)\//;
   if (!allowedHostPattern.test(benchmarkXccdfUrl)) {
     throw new Error(`OpenSCAP: refusing benchmarkXccdfUrl "${benchmarkXccdfUrl}" \u2014 must match ${allowedHostPattern}`);
   }
@@ -100,6 +81,8 @@ function buildScapScript(opts: OpenScapScanOptions): string {
 
   return `#!/bin/bash
 set -euo pipefail
+WORK_DIR=$(mktemp -d /tmp/stig-tracker-oscap.XXXXXXXX)
+trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 # ── Install oscap if needed ──────────────────────────────────────────────────
 if ! command -v oscap &>/dev/null; then
@@ -113,20 +96,35 @@ if ! command -v oscap &>/dev/null; then
 fi
 
 # ── Download STIG content ────────────────────────────────────────────────────
-curl -sSL "${benchmarkXccdfUrl}" -o "${contentPath}"
+curl -fsSL "${benchmarkXccdfUrl}" -o "${contentPath}"
 if file "${contentPath}" | grep -q "Zip"; then
-  cd /tmp && unzip -o stig_content.zip -d stig_content/
-  XCCDF=$(find /tmp/stig_content -name "*xccdf.xml" | head -1)
+  cd "$WORK_DIR" && unzip -o stig_content.zip -d stig_content/
+  mapfile -t CANDIDATES < <(find "$WORK_DIR/stig_content" -name "*xccdf.xml")
+  if [ "\${#CANDIDATES[@]}" -ne 1 ]; then
+    echo "ERROR: SCAP archive must contain exactly one XCCDF document"
+    exit 1
+  fi
+  XCCDF="\${CANDIDATES[0]}"
 else
   XCCDF="${contentPath}"
 fi
 
 # ── Run SCAP evaluation ──────────────────────────────────────────────────────
+rm -f "${arfPath}"
+oscap info "$XCCDF" | grep -F -- "${profileName}" >/dev/null || {
+  echo "ERROR: Requested profile is not present in the downloaded SCAP content"
+  exit 1
+}
+EXIT=0
 oscap xccdf eval \\
   --profile "${profileName}" \\
   --results-arf "${arfPath}" \\
-  --report /tmp/stig_report.html \\
-  "$XCCDF" || EXIT=$?  # oscap exits 2 on non-compliant — tolerate it
+  --report "$WORK_DIR/stig_report.html" \\
+  "$XCCDF" || EXIT=$?
+if [ "$EXIT" -ne 0 ] && [ "$EXIT" -ne 2 ]; then
+  echo "ERROR: OpenSCAP evaluation failed with exit code $EXIT"
+  exit "$EXIT"
+fi
 
 # ── Encode ARF XML for extraction ───────────────────────────────────────────
 if [ -f "${arfPath}" ]; then

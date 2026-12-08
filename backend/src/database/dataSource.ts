@@ -8,6 +8,9 @@ import { ControlMappingEntity } from '../models/ControlMapping';
 import { ScanEntity } from '../models/Scan';
 import { FindingEntity } from '../models/Finding';
 import { ChecklistEntity } from '../models/Checklist';
+import { ImportedChecklistEntity } from '../models/ImportedChecklist';
+import { ChecklistRuleEntity } from '../models/ChecklistRule';
+import { ChecklistBatchEntity } from '../models/ChecklistBatch';
 import { UserEntity } from '../models/User';
 import { RoleEntity } from '../models/Role';
 import { ExceptionEntity } from '../models/Exception';
@@ -32,6 +35,7 @@ import { ScanPolicyEntity } from '../models/ScanPolicy';
 import { PowerScheduleEntity } from '../models/PowerSchedule';
 import { EmassConfigEntity } from '../models/EmassConfig';
 import { StigReleaseCandidateEntity } from '../models/StigReleaseCandidate';
+import { StigAssessmentJobEntity } from '../models/StigAssessmentJob';
 import {
   GpoReleaseEntity, GpoJobEntity, GpoAgentEntity,
 } from '../models/GpoRelease';
@@ -63,6 +67,9 @@ export const AppDataSource = new DataSource({
     ScanEntity,
     FindingEntity,
     ChecklistEntity,
+    ImportedChecklistEntity,
+    ChecklistRuleEntity,
+    ChecklistBatchEntity,
     UserEntity,
     RoleEntity,
     ExceptionEntity,
@@ -88,6 +95,7 @@ export const AppDataSource = new DataSource({
     PowerScheduleEntity,
     EmassConfigEntity,
     StigReleaseCandidateEntity,
+    StigAssessmentJobEntity,
     GpoReleaseEntity,
     GpoJobEntity,
     GpoAgentEntity,

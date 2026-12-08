@@ -37,6 +37,7 @@ import {
 } from '../scanning/guestConfigDeployer';
 import { reapplyAllForMachine } from '../services/manualAnswers';
 import { assessApplicableStigs, AssessmentSummary } from '../services/stigAssessmentService';
+import { loadMachineCompliance } from '../services/machineCompliance';
 import { logger } from '../utils/logger';
 import { randomUUID as uuidv4 } from 'crypto';
 
@@ -174,13 +175,7 @@ export class ScanOrchestrator {
       // re-applied here so newly-discovered machines inherit them and edits
       // re-propagate. Machine-specific answers always take precedence.
       for (const machine of machines) {
-        try {
-          await reapplyAllForMachine(AppDataSource, machine);
-        } catch (maErr: any) {
-          logger.warn(
-            `[Orchestrator] Manual-answer inheritance skipped for ${machine.name}: ${maErr?.message}`,
-          );
-        }
+        await reapplyAllForMachine(AppDataSource, machine);
       }
 
       // Recompute authoritative totals from the DB: the GC step may have changed
@@ -510,16 +505,10 @@ async function updateMachineRollups(
   machines: MachineEntity[],
   completedAt: Date,
 ): Promise<void> {
-  const findingRepo = AppDataSource.getRepository(FindingEntity);
   const machineRepo = AppDataSource.getRepository(MachineEntity);
-
+  const compliance = await loadMachineCompliance(AppDataSource, machines);
   for (const m of machines) {
-    const findings = await findingRepo.find({ where: { machineId: m.id } });
-    const applicable = findings.filter((f) => f.status !== 'not_applicable');
-    const passing = findings.filter((f) => f.status === 'not_a_finding');
-    m.complianceScore = applicable.length
-      ? Math.round((passing.length / applicable.length) * 100)
-      : 0;
+    m.complianceScore = compliance.get(m.id)!.breakdown.score;
     m.lastScanDate = completedAt;
     await machineRepo.save(m);
   }
@@ -543,13 +532,13 @@ interface PersistScansArgs {
 
 async function persistScans(args: PersistScansArgs): Promise<string> {
   const scanRepo = AppDataSource.getRepository(ScanEntity);
-  const findingRepo = AppDataSource.getRepository(FindingEntity);
+  const compliance = await loadMachineCompliance(AppDataSource, args.machines);
 
   // Write a Scan row per machine so the per-machine "last scan" UI works.
   for (const m of args.machines) {
-    const findings = await findingRepo.find({ where: { machineId: m.id } });
-    const open = findings.filter((f) => f.status === 'open').length;
-    const compliant = findings.filter((f) => f.status === 'not_a_finding').length;
+    const detail = compliance.get(m.id)!;
+    const open = detail.breakdown.open;
+    const compliant = detail.breakdown.notAFinding;
 
     const row = scanRepo.create({
       machineId: m.id,
@@ -561,7 +550,7 @@ async function persistScans(args: PersistScansArgs): Promise<string> {
       status: 'completed',
       startedAt: args.startedAt,
       completedAt: args.completedAt,
-      totalControls: findings.length,
+      totalControls: detail.breakdown.expectedRules ?? detail.findings.length,
       openFindings: open,
       compliantControls: compliant,
     });
@@ -701,16 +690,16 @@ async function ingestGuestConfiguration(
 async function summariseMachineFindings(
   machines: MachineEntity[],
 ): Promise<{ total: number; open: number; compliant: number }> {
-  const findingRepo = AppDataSource.getRepository(FindingEntity);
+  const compliance = await loadMachineCompliance(AppDataSource, machines);
   let total = 0;
   let open = 0;
   let compliant = 0;
 
   for (const m of machines) {
-    const findings = await findingRepo.find({ where: { machineId: m.id } });
-    total += findings.length;
-    open += findings.filter((f) => f.status === 'open').length;
-    compliant += findings.filter((f) => f.status === 'not_a_finding').length;
+    const detail = compliance.get(m.id)!;
+    total += detail.breakdown.expectedRules ?? detail.findings.length;
+    open += detail.breakdown.open;
+    compliant += detail.breakdown.notAFinding;
   }
 
   return { total, open, compliant };

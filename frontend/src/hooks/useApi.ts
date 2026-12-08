@@ -63,3 +63,10 @@ api.interceptors.request.use(async (config) => {
 export function useApi(): AxiosInstance {
   return api;
 }
+
+export function apiErrorMessage(error: unknown): string {
+  if (axios.isAxiosError<{ message?: string }>(error) && error.response?.data?.message) {
+    return error.response.data.message;
+  }
+  return error instanceof Error ? error.message : 'Request failed';
+}

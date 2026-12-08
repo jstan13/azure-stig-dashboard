@@ -35,6 +35,28 @@ describe('GET /api/machines', () => {
     expect(res.status).toBe(200);
     expect(res.body.data.length).toBeLessThanOrEqual(1);
   });
+
+  it('filters CAT I drilldowns before pagination', async () => {
+    const res = await request(app).get('/api/machines?findingStatus=open&severity=high&pageSize=1');
+    expect(res.status).toBe(200);
+    const expected = mockStore.machines.filter((machine) => mockStore.findings.some((finding) =>
+      finding.machineId === machine.id && finding.status === 'open' && finding.severity === 'high'));
+    expect(res.body.total).toBe(expected.length);
+    expect(res.body.data.every((machine: { id: string }) => expected.some((m) => m.id === machine.id))).toBe(true);
+  });
+
+  it('validates filters instead of returning an unfiltered successful response', async () => {
+    const res = await request(app).get('/api/machines?severity=invalid');
+    expect(res.status).toBe(400);
+  });
+
+  it('uses the same score in inventory and machine detail', async () => {
+    const inventory = await request(app).get('/api/machines?pageSize=1');
+    const machine = inventory.body.data[0];
+    const detail = await request(app).get(`/api/machines/${machine.id}`);
+    expect(machine.complianceScore).toBe(detail.body.summary.complianceScore);
+    expect(detail.body.complianceScore).toBe(machine.complianceScore);
+  });
 });
 
 describe('GET /api/machines/:id', () => {
