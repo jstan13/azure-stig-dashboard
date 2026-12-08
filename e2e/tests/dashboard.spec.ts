@@ -110,7 +110,7 @@ test.describe('Authenticated UI', () => {
 
   test('inventory search filters machines', async ({ page }) => {
     await page.goto('/inventory');
-    const searchBox = page.getByPlaceholder('Search name or resource group…');
+    const searchBox = page.getByPlaceholder(/Search name or resource group/);
     await searchBox.fill('WORKSTATION-01');
     await searchBox.press('Enter');
     await expect(page.getByText('WIN10-WORKSTATION-01')).toBeVisible();
