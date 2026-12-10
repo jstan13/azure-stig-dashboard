@@ -6,11 +6,28 @@ import {
   compareStigVersions,
   isPowerStigVersionSupported,
   resolvePowerStigBenchmark,
+  resolvePowerStigProductBenchmark,
+  isPowerStigProductVersionSupported,
 } from '../scanning/powerStigSupport';
 
 const repoFile = (...parts: string[]) => path.resolve(__dirname, '../../../', ...parts);
 
 describe('PowerSTIG support matrix', () => {
+  it('resolves only the exact pinned Windows browser identities and shipped releases', () => {
+    expect(resolvePowerStigProductBenchmark('Google_Chrome_Current_Windows')).toEqual({ resource: 'Chrome' });
+    expect(resolvePowerStigProductBenchmark('MS_Edge_STIG')).toEqual({ resource: 'Edge' });
+    expect(resolvePowerStigProductBenchmark('MOZ_Firefox_STIG')).toEqual({ resource: 'FireFox' });
+    expect(isPowerStigProductVersionSupported('MOZ_Firefox_STIG', 'V6R6')).toBe(true);
+    expect(isPowerStigProductVersionSupported('MOZ_Firefox_STIG', 'V6R7')).toBe(true);
+    expect(isPowerStigProductVersionSupported('MOZ_Firefox_STIG', 'V6R8')).toBe(false);
+    expect(isPowerStigProductVersionSupported('MOZ_Firefox_Linux_STIG', 'V6R7')).toBe(false);
+    expect(isPowerStigProductVersionSupported('Google_Chrome_Current_Windows', 'V2R11')).toBe(true);
+    expect(isPowerStigProductVersionSupported('MS_Edge_STIG', 'V2R4')).toBe(true);
+    expect(isPowerStigProductVersionSupported('MS_Edge_STIG', 'V2R5')).toBe(false);
+    expect(isPowerStigProductVersionSupported('Google_Chrome_Current_Linux', 'V2R11')).toBe(false);
+    expect(resolvePowerStigProductBenchmark('Not_MS_Edge_STIG')).toBeNull();
+    expect(resolvePowerStigBenchmark('Google_Chrome_Current_Windows')).toBeNull();
+  });
   it('only supports versions the pinned module ships', () => {
     expect(isPowerStigVersionSupported('Windows_Server_2022_STIG', 'V2R8')).toBe(true);
     expect(isPowerStigVersionSupported('Windows_Server_2022_STIG', 'V2R7')).toBe(true);

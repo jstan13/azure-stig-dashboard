@@ -1,378 +1,184 @@
-/**
- * POST /api/export/checklist  — generate and return a .ckl or JSON checklist
- *
- * Body:
- *   { machineId: string, format: 'ckl' | 'json' | 'csv' }
- */
-
-import { Router } from 'express';
+import { Router, json } from 'express';
+import { z } from 'zod';
+import { randomUUID } from 'crypto';
+import { strToU8, zipSync } from 'fflate';
 import { generateCKL, CKLFinding } from '../exporters/cklExporter';
-import {
-  enforceMappingChain,
-  MappingChainViolationError,
-} from '../exporters';
+import { generateAssessmentCklb } from '../exporters/cklbExporter';
+import { generateXccdf } from '../exporters/xccdfExporter';
+import { generateOscal, isAssessmentPlanUri } from '../exporters/oscalExporter';
+import { findingAnnotation, INTERCHANGE_NS } from '../exporters/assessment';
+import { loadAssessment, loadMockAssessment } from '../exporters/loadAssessment';
+import { enforceMappingChain, MappingChainViolationError } from '../exporters';
 import { AppDataSource, mockStore } from '../database/dataSource';
-import { MachineEntity } from '../models/Machine';
-import { FindingEntity } from '../models/Finding';
-import { ControlEntity } from '../models/Control';
 import { ChecklistEntity } from '../models/Checklist';
 import { createError } from '../middleware/errorHandler';
-import { requirePermission, scopeByMachineBody } from '../middleware/authz';
+import { requirePermission, resolveRoles, scopeByMachineBody, scopeByMachineParam } from '../middleware/authz';
+import { ExternalAssessmentImportEntity } from '../models/ExternalAssessmentImport';
 import { recordAudit } from '../auth';
-import type { AuditRequest } from '../auth';
-import { randomUUID as uuidv4 } from 'crypto';
+import { primaryGlobalRole } from '../auth/can';
 import { loadRiskAcceptances, withRiskAcceptance } from '../services/poamRiskAcceptance';
+import { externalAssessmentSchema, externalAssessmentCommitSchema } from '../checklists/assessmentInterchange';
+import { applyExternalAssessment, externalAssessmentTransaction, previewExternalAssessment } from '../checklists/externalAssessmentIngestion';
+import { mockAssessmentDatabase } from '../checklists/externalAssessmentMock';
+import { ChecklistActor } from '../checklists/workspace';
+import type { Request, RequestHandler } from 'express';
 
 const router = Router();
 const MOCK_MODE = () => process.env.MOCK_MODE === 'true';
+const exportSchema = z.object({
+  machineId: z.string().min(1).max(200),
+  format: z.enum(['ckl', 'cklb', 'json', 'csv', 'xccdf', 'oscal']).default('ckl'),
+  stigVersionIds: z.array(z.string().min(1).max(200)).min(1).max(100).optional(),
+  assessmentPlanHref: z.string().trim().max(2000).refine(isAssessmentPlanUri, 'Use an assessment plan HTTPS URI or URN without credentials').optional(),
+}).strict().refine((input) => input.format !== 'oscal' || !!input.assessmentPlanHref, 'OSCAL export requires the URI of an actual assessment plan defining the selected STIG-native objectives');
 
-/** Prevent CSV-injection (Excel formula execution / DDE) by neutralising
- *  cells that begin with =, +, -, @, tab, or carriage return. See OWASP.
- *  Exported for unit testing. */
 export function csvSafe(value: string | undefined | null): string {
   const s = String(value ?? '');
   const escaped = s.replace(/"/g, '""');
-  if (/^[=+\-@\t\r]/.test(escaped)) {
-    return `"'${escaped}"`;
-  }
-  return `"${escaped}"`;
+  return /^[=+\-@\t\r]/.test(escaped) ? `"'${escaped}"` : `"${escaped}"`;
 }
 
-/** Sanitize a value for safe use inside a Content-Disposition `filename="..."`
- *  attribute. Strips quotes, control chars (incl. CR/LF to prevent header
- *  injection), and path separators, then caps length. Falls back to "export".
- *  Exported for unit testing. */
 export function safeFilename(value: string | undefined | null): string {
-  const cleaned = String(value ?? '')
-    .replace(/[^A-Za-z0-9._-]+/g, '_') // allow only filename-safe characters
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 100);
-  return cleaned || 'export';
+  return String(value ?? '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 100) || 'export';
 }
 
-function renderCsv(findings: CKLFinding[]): string {
-  const header =
-    'VulnID,StigRef,Title,Severity,Status,Comments,FindingDetails\n';
-  const rows = findings
-    .map(
-      (f) =>
-        [
-          csvSafe(f.vulnId),
-          csvSafe(f.stigRef),
-          csvSafe(f.title),
-          csvSafe(f.severity),
-          csvSafe(f.status),
-          csvSafe(f.comments),
-          csvSafe(f.findingDetails),
-        ].join(','),
-    )
-    .join('\n');
-  return header + rows;
+function renderCsv(findings: (CKLFinding & Record<string, any>)[]): string {
+  return 'VulnID,StigRef,Title,Severity,Status,Comments,FindingDetails,OriginalStatus,ObservedAt,EvidenceState,BenchmarkID,BenchmarkVersion,SourceHash,RuleID,Provenance,PublisherProvenance\n'
+    + findings.map((f) => [
+      f.vulnId, f.stigRef, f.title, f.severity, f.status, f.comments, f.findingDetails,
+      f.originalStatus, f.freshness?.observedAt, f.freshness?.state,
+      f.benchmarkId, f.benchmarkVersion, f.sourceHash, f.ruleId,
+      JSON.stringify({ ...f.provenance, sourceType: f.sourceType, missing: f.missing, cciRefs: f.ccis ?? [] }),
+      JSON.stringify(f.publisherProvenance),
+    ].map(csvSafe).join(',')).join('\n');
 }
+function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (!result.success) throw createError(result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), 400, 'VALIDATION_ERROR');
+  return result.data;
+}
+async function actorOf(req: Request): Promise<ChecklistActor> {
+  if (!req.principal) throw createError('Authentication required', 401, 'UNAUTHORIZED');
+  const roles = await resolveRoles(req.principal);
+  return { id: req.principal.objectId, role: primaryGlobalRole(roles), roles,
+    correlationId: req.correlationId ?? randomUUID(), ip: req.ip ?? 'unknown' };
+}
+router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
+const validateImportScope: RequestHandler = (req, _res, next) => {
+  try {
+    const identifiers = z.object({
+      machineId: MOCK_MODE() ? z.string().min(1).max(200) : z.string().uuid(),
+      stigVersionId: MOCK_MODE() ? z.string().min(1).max(200) : z.string().uuid(),
+    });
+    parse(identifiers, req.body);
+    next();
+  } catch (error) { next(error); }
+};
+const importGuards = [
+  requirePermission('findings:write'), json({ limit: '21mb' }), validateImportScope,
+  requirePermission('findings:write', scopeByMachineBody('machineId')),
+];
 
-router.post(
-  '/checklist',
-  requirePermission('export:generate', scopeByMachineBody('machineId')),
-  async (req, res, next) => {
-    const { machineId, format = 'ckl' } = req.body;
-
-    if (!machineId) {
-      return next(createError('machineId is required', 400, 'VALIDATION_ERROR'));
+router.post('/checklist', requirePermission('export:generate', scopeByMachineBody('machineId')), async (req, res, next) => {
+  try {
+    const { machineId, format, stigVersionIds, assessmentPlanHref } = parse(exportSchema, req.body);
+    const asOf = new Date();
+    const loaded = MOCK_MODE() ? loadMockAssessment(machineId, stigVersionIds, asOf)
+      : await AppDataSource.transaction('REPEATABLE READ', (db) => loadAssessment(db, machineId, stigVersionIds, asOf));
+    const { data } = loaded;
+    if (!data.releases.length) throw createError('No exact-release controls are installed for this machine', 422, 'EXACT_RELEASE_REQUIRED');
+    const keys = new Set(data.releases.flatMap((r) => r.findings.map((f) => f.controlId)));
+    if (process.env.STRICT_TRACEABILITY === 'true') {
+      try { enforceMappingChain(loaded.rawFindings.filter((f) => keys.has(f.controlId))); }
+      catch (error) {
+        if (!(error instanceof MappingChainViolationError)) throw error;
+        await recordAudit(req, {
+          action: 'checklist.export_rejected', entityType: 'machine', entityId: machineId,
+          after: { format, violations: error.violations, reason: 'mapping_chain_incomplete' }, result: 'Denied',
+        });
+        return res.status(422).json({ error: error.message, code: error.errorCode, violations: error.violations });
+      }
     }
-
-    if (MOCK_MODE()) {
-      const machine = mockStore.machines.find((m: any) => m.id === machineId);
-      if (!machine) return next(createError('Machine not found', 404, 'NOT_FOUND'));
-
-      const rawFindings = mockStore.findings.filter((f: any) => f.machineId === machineId);
-
-      // Constitution Principle IV / FR-009: every exported finding must carry
-      // a complete mappingChain. Enforcement is opt-in via STRICT_TRACEABILITY
-      // so existing fixture-based tests continue to pass; production deployments
-      // set this to `true` (see infra/main.bicep / azure.yaml) and Phase 3+
-      // ingestion will populate mappingChain on every Finding it emits.
-      if (process.env.STRICT_TRACEABILITY === 'true') {
-        try {
-          enforceMappingChain(
-            rawFindings.map((f: any) => ({
-              id: f.id,
-              machineId: f.machineId,
-              controlId: f.controlId,
-              status: f.status,
-              severity: f.severity,
-              mappingChain: f.mappingChain ?? null,
-            })),
-          );
-        } catch (err) {
-          if (err instanceof MappingChainViolationError) {
-            await recordAudit(req, {
-              action: 'checklist.export_rejected',
-              entityType: 'machine',
-              entityId: machineId,
-              after: {
-                format,
-                violations: err.violations,
-                reason: 'mapping_chain_incomplete',
-              },
-              result: 'Denied',
-            });
-            return res.status(422).json({
-              error: err.message,
-              code: err.errorCode,
-              violations: err.violations,
-            });
-          }
-          throw err;
-        }
-      }
-
-      const accepted = await loadRiskAcceptances(rawFindings.map((f: any) => f.id));
-      const findings: CKLFinding[] = rawFindings.map((f: any) => {
-          const control = mockStore.controls.find((c: any) => c.id === f.controlId);
-          return {
-            vulnId: control?.id || f.controlId,
-            ruleId: `${control?.id || f.controlId}_rule`,
-            stigRef: control?.stigId,
-            title: control?.title,
-            severity: f.severity || control?.severity || 'medium',
-            status: f.status,
-            findingDetails: f.findingDetails || '',
-            comments: withRiskAcceptance(f.comments, accepted.get(f.id)),
-            checkContent: control?.checkContent,
-            fixText: control?.fixText,
-            ccis: control?.ccis,
-          };
-        });
-
-      // Log the export through the canonical Auditor (FR-003 / Principle II).
-      // The MockAuditWriter mirrors entries into mockStore.auditLogs so the
-      // legacy GET /api/audit endpoint continues to surface them.
-      const auditReq = req as unknown as AuditRequest;
-      const actor = (req as any).auth?.email || (req as any).auth?.sub || 'api';
-      const actorRole =
-        ((req as any).auth?.roles as string[] | undefined)?.[0] ?? 'unknown';
-      void auditReq.audit?.record({
-        actorUserId: actor,
-        actorRole,
-        action: 'checklist.exported',
-        entityType: 'machine',
-        entityId: machineId,
-        before: undefined,
-        after: { format, machineName: machine.name },
-        result: 'Success',
-        correlationId: auditReq.correlationId ?? 'no-correlation',
-        sourceIp: req.ip ?? 'unknown',
-      });
-
-      // Track checklist
-      mockStore.checklists.push({
-        id: uuidv4(),
-        machineId,
-        exportedBy: actor,
-        format,
-        archived: false,
-        metadata: { machineName: machine.name, findingCount: findings.length },
-        createdAt: new Date().toISOString(),
-      });
-
-      const dlBase = safeFilename(machine.name);
-      if (format === 'ckl') {
-        const xml = generateCKL({
-          machineId,
-          machineName: machine.name,
-          osType: machine.osType,
-          osVersion: machine.osVersion,
-          hostFQDN: `${machine.name}.domain.local`,
-          findings,
-        });
-
-        res.setHeader('Content-Type', 'application/xml');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${dlBase}_${new Date().toISOString().slice(0, 10)}.ckl"`,
-        );
-        return res.send(xml);
-      }
-
-      if (format === 'json') {
-        res.setHeader('Content-Type', 'application/json');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${dlBase}_${new Date().toISOString().slice(0, 10)}.json"`,
-        );
-        return res.json({
-          machine: { id: machineId, name: machine.name, osType: machine.osType },
-          exportDate: new Date().toISOString(),
-          findings,
-        });
-      }
-
-      if (format === 'csv') {
-        const csv = renderCsv(findings);
-        res.setHeader('Content-Type', 'text/csv');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${dlBase}_${new Date().toISOString().slice(0, 10)}.csv"`,
-        );
-        return res.send(csv);
-      }
-
-      return next(createError('Invalid format. Supported: ckl, json, csv', 400, 'VALIDATION_ERROR'));
+    const accepted = await loadRiskAcceptances(loaded.rawFindings.map((f) => f.id));
+    for (const release of data.releases) for (const finding of release.findings) {
+      finding.comments = withRiskAcceptance(finding.comments ?? '', accepted.get(finding.provenance.findingId ?? ''));
     }
-
-    // ── Real DB-backed path ──────────────────────────────────────────────
-    try {
-      const machineRepo = AppDataSource.getRepository(MachineEntity);
-      const findingRepo = AppDataSource.getRepository(FindingEntity);
-      const controlRepo = AppDataSource.getRepository(ControlEntity);
-      const checklistRepo = AppDataSource.getRepository(ChecklistEntity);
-
-      const machine = await machineRepo.findOne({ where: { id: machineId } });
-      if (!machine) return next(createError('Machine not found', 404, 'NOT_FOUND'));
-
-      const rawFindings = await findingRepo.find({ where: { machineId } });
-
-      if (process.env.STRICT_TRACEABILITY === 'true') {
-        try {
-          enforceMappingChain(
-            rawFindings.map((f) => ({
-              id: f.id,
-              machineId: f.machineId,
-              controlId: f.controlId,
-              status: f.status,
-              severity: f.severity,
-              mappingChain: f.mappingChain ?? null,
-            })),
-          );
-        } catch (err) {
-          if (err instanceof MappingChainViolationError) {
-            await recordAudit(req, {
-              action: 'checklist.export_rejected',
-              entityType: 'machine',
-              entityId: machineId,
-              after: {
-                format,
-                violations: err.violations,
-                reason: 'mapping_chain_incomplete',
-              },
-              result: 'Denied',
-            });
-            return res.status(422).json({
-              error: err.message,
-              code: err.errorCode,
-              violations: err.violations,
-            });
-          }
-          throw err;
-        }
-      }
-
-      // Fetch controls referenced by the findings, in one round trip
-      const controlIds = Array.from(new Set(rawFindings.map((f) => f.controlId)));
-      const controls = controlIds.length
-        ? await controlRepo.findByIds(controlIds)
-        : [];
-      const controlById = new Map(controls.map((c) => [c.id, c]));
-      const accepted = await loadRiskAcceptances(rawFindings.map((f) => f.id));
-
-      const findings: CKLFinding[] = rawFindings.map((f) => {
-        const control = controlById.get(f.controlId);
-        return {
-          vulnId: control?.vulnId || control?.id || f.controlId,
-          ruleId: control?.ruleId || `${control?.id || f.controlId}_rule`,
-          stigRef: control?.stigId,
-          title: control?.title,
-          severity: f.severity || control?.severity || 'medium',
-          status: f.status,
-          findingDetails: f.findingDetails || '',
-          comments: withRiskAcceptance(f.comments, accepted.get(f.id)),
-          checkContent: control?.checkContent,
-          fixText: control?.fixText,
-          ccis: control?.ccis,
-        };
+    const findings = data.releases.flatMap((r) => r.findings.map((f) => ({
+      ...f, benchmarkId: r.benchmarkId, benchmarkVersion: r.version, sourceHash: r.sourceHash,
+      publisherProvenance: r.publisherProvenance,
+    })));
+    let body: string | Buffer;
+    let mime = 'application/json';
+    let extension: string = format === 'oscal' ? 'oscal.json' : format;
+    if (format === 'ckl') {
+      mime = 'application/xml';
+      body = generateCKL({
+        machineId, machineName: data.machine.name, findings,
+        benchmarks: data.releases.map((r) => ({
+          ...r, id: r.benchmarkId,
+          findings: r.findings.map((f) => ({
+            ...f, comments: [f.comments, `${INTERCHANGE_NS} ${findingAnnotation(f)}`].filter(Boolean).join('\n'),
+          })),
+        })),
       });
-
-      const auditReq = req as unknown as AuditRequest;
-      const actor =
-        (req as any).auth?.email || (req as any).auth?.sub || 'api';
-      const actorRole =
-        ((req as any).auth?.roles as string[] | undefined)?.[0] ?? 'unknown';
-      void auditReq.audit?.record({
-        actorUserId: actor,
-        actorRole,
-        action: 'checklist.exported',
-        entityType: 'machine',
-        entityId: machineId,
-        before: undefined,
-        after: { format, machineName: machine.name },
-        result: 'Success',
-        correlationId: auditReq.correlationId ?? 'no-correlation',
-        sourceIp: req.ip ?? 'unknown',
-      });
-
-      await checklistRepo.save(
-        checklistRepo.create({
-          id: uuidv4(),
-          machineId,
-          exportedBy: actor,
-          format,
-          archived: false,
-          metadata: {
-            machineName: machine.name,
-            findingCount: findings.length,
-          },
-        } as any),
-      );
-
-      const dlBase = safeFilename(machine.name);
-      if (format === 'ckl') {
-        const xml = generateCKL({
-          machineId,
-          machineName: machine.name,
-          osType: machine.osType,
-          osVersion: machine.osVersion,
-          hostFQDN: `${machine.name}.domain.local`,
-          findings,
-        });
-
-        res.setHeader('Content-Type', 'application/xml');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${dlBase}_${new Date().toISOString().slice(0, 10)}.ckl"`,
-        );
-        return res.send(xml);
-      }
-
-      if (format === 'json') {
-        res.setHeader('Content-Type', 'application/json');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${dlBase}_${new Date().toISOString().slice(0, 10)}.json"`,
-        );
-        return res.json({
-          machine: { id: machineId, name: machine.name, osType: machine.osType },
-          exportDate: new Date().toISOString(),
-          findings,
-        });
-      }
-
-      if (format === 'csv') {
-        const csv = renderCsv(findings);
-        res.setHeader('Content-Type', 'text/csv');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${dlBase}_${new Date().toISOString().slice(0, 10)}.csv"`,
-        );
-        return res.send(csv);
-      }
-
-      return next(
-        createError('Invalid format. Supported: ckl, json, csv', 400, 'VALIDATION_ERROR'),
-      );
-    } catch (err) {
-      return next(err);
+    } else if (format === 'cklb') body = JSON.stringify(generateAssessmentCklb(data), null, 2);
+    else if (format === 'json') body = JSON.stringify({
+      machine: { id: machineId, name: data.machine.name, osType: data.machine.osType },
+      exportDate: data.exportDate, findings, releases: data.releases,
+    });
+    else if (format === 'csv') { mime = 'text/csv'; body = renderCsv(findings); }
+    else if (format === 'oscal') body = JSON.stringify(generateOscal(data, assessmentPlanHref!), null, 2);
+    else if (data.releases.length === 1) {
+      mime = 'application/xml'; extension = 'xccdf.xml'; body = generateXccdf(data, 0);
+    } else {
+      const files = Object.fromEntries(data.releases.map((r, i) => [
+        `${i + 1}_${safeFilename(r.benchmarkId)}_${safeFilename(r.version)}.xccdf.xml`, strToU8(generateXccdf(data, i)),
+      ]));
+      mime = 'application/zip'; extension = 'xccdf.zip';
+      body = Buffer.from(zipSync(files, { mtime: new Date(data.exportDate) }));
     }
-  },
-);
+    const actor = req.principal?.objectId ?? 'api';
+    const metadata = { machineName: data.machine.name, findingCount: findings.length,
+      releases: data.releases.map(({ findings: _findings, ...release }) => release), asOf: data.exportDate };
+    if (MOCK_MODE()) mockStore.checklists.push({
+      id: randomUUID(), machineId, exportedBy: actor, format, archived: false, metadata, createdAt: data.exportDate,
+    });
+    else await AppDataSource.getRepository(ChecklistEntity).save({ machineId, exportedBy: actor, format, archived: false, metadata });
+    await recordAudit(req, { action: 'checklist.exported', entityType: 'machine', entityId: machineId,
+      after: { format, ...metadata }, result: 'Success' });
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename(data.machine.name)}_${data.exportDate.slice(0, 10)}.${extension}"`);
+    return res.send(body);
+  } catch (error) { return next(error); }
+});
+
+router.post('/assessments/import-preview', ...importGuards, async (req, res, next) => {
+  try {
+    const input = parse(externalAssessmentSchema, req.body);
+    const actor = await actorOf(req);
+    const db = MOCK_MODE() ? mockAssessmentDatabase() : AppDataSource;
+    const { _internal: _ignored, ...preview } = await externalAssessmentTransaction(db, (manager) => previewExternalAssessment(manager, actor, input));
+    return res.json(preview);
+  } catch (error) { return next(error); }
+});
+router.post('/assessments/import', ...importGuards, async (req, res, next) => {
+  try {
+    const { confirmed: _confirmed, previewHash, ...input } = parse(externalAssessmentCommitSchema, req.body);
+    return res.json(await applyExternalAssessment(MOCK_MODE() ? mockAssessmentDatabase() : AppDataSource, await actorOf(req), input, previewHash));
+  } catch (error) { return next(error); }
+});
+
+router.get('/assessments/:machineId/imports/:receiptId', requirePermission('dashboard:read', scopeByMachineParam('machineId')), async (req, res, next) => {
+  try {
+    const { machineId, receiptId } = parse(z.object({
+      machineId: z.string().min(1).max(200), receiptId: z.string().uuid(),
+    }), req.params);
+    if (!MOCK_MODE() && !z.string().uuid().safeParse(machineId).success) throw createError('machineId must be a UUID', 400, 'VALIDATION_ERROR');
+    const db = MOCK_MODE() ? mockAssessmentDatabase() : AppDataSource;
+    const receipt = await db.getRepository(ExternalAssessmentImportEntity).findOneBy({ id: receiptId, machineId });
+    if (!receipt) throw createError('Assessment import not found within this machine boundary', 404, 'NOT_FOUND');
+    return res.json(receipt);
+  } catch (error) { return next(error); }
+});
 
 export default router;

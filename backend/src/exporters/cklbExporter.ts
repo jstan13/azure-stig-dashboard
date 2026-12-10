@@ -1,3 +1,5 @@
+import { AssessmentExport, findingAnnotation, INTERCHANGE_NS, requireQualifiedAssessment, stableUuid } from './assessment';
+
 /**
  * CKLB exporter — STIG Viewer 3 / eMASS native JSON checklist format.
  *
@@ -137,4 +139,39 @@ function mapStatus(s: string): string {
     case 'not_applicable':  return 'not_applicable';
     default:                return 'not_reviewed';
   }
+}
+
+/** Project through the native CKLB serializer, replacing its legacy fallback metadata with exact releases. */
+export function generateAssessmentCklb(data: AssessmentExport): any {
+    requireQualifiedAssessment(data);
+    const stigs = data.releases.map((release) => {
+      const findings = release.findings.map((f) => ({
+        id: stableUuid(`${data.machine.id}:${f.controlId}`), controlId: f.controlId,
+        status: f.status, severity: f.severity, comments: f.comments, findingDetails: f.findingDetails,
+      }));
+      const controls = release.findings.map((f) => ({
+        id: f.controlId, vulnNum: f.vulnId, ruleId: f.ruleId, ruleTitle: f.title,
+        checkContent: f.checkContent, fixText: f.fixText, severity: f.severity, ccis: f.ccis,
+        stigBenchmarkId: release.benchmarkId, stigBenchmarkVersion: release.version,
+      }));
+      const native = generateCklb(data.machine, findings, controls).stigs[0];
+      return {
+        ...native, display_name: release.title, stig_name: release.title,
+        version: release.version, release_info: release.releaseInfo,
+        uuid: stableUuid(`${release.id}:${release.sourceHash}`),
+        source_sha256: release.sourceHash,
+        publisher_provenance: release.publisherProvenance,
+        rules: native.rules.map((rule: any, index: number) => ({
+          ...rule, stig_uuid: stableUuid(`${release.id}:${release.findings[index].controlId}`),
+          rule_version: release.findings[index].stigRef || release.findings[index].ruleId,
+          comments: [release.findings[index].comments, `${INTERCHANGE_NS} ${findingAnnotation(release.findings[index])}`].filter(Boolean).join('\n'),
+          stig_tracker_assessment: JSON.parse(findingAnnotation(release.findings[index])),
+        })),
+      };
+    });
+    return {
+      ...generateCklb({ ...data.machine, id: stableUuid(data.machine.id) }, [], []),
+      stigs, stig_tracker_exported_at: data.exportDate,
+      title: `${data.machine.name} STIG Checklist`,
+    };
 }

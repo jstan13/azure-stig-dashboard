@@ -31,14 +31,22 @@ Implemented behind disabled-by-default backend/frontend flags:
   persisted provenance/history, and guarded whole-batch undo.
 - Individual CKLB and ZIP-of-separate-CKLB exports with unique filenames and
   a source/revision/export-hash manifest. No scanner or inheritance coupling.
+- Optional explicit inventory links with hostname suggestions and separate
+  checklist/machine authorization; consistent machine/pool/OS/link/lifecycle
+  filters. Application searches declared checklist metadata, not installed
+  software. Changing scope filters clears selections.
+- Disabled-by-default retention: archive after 365 inactive days, retain a
+  30-day restore window, then purge source/rule content. Admin reasons, legal
+  holds, restore and read-only previews; preserved audits/batch evidence.
 - PostgreSQL migration, transaction/locking/rollback/integrity/authorization
   tests, synthetic Chromium contracts, and
   [operator/validation documentation](../README.md#experimental-cross-checklist-cklb-assessment).
 
 The user-approved initial limits are 100 files, 10 MiB per file, and 100 MiB
 total; assessment selections are capped at 1,000 instances, ZIP selections at
-100 documents. Sources and history are retained indefinitely by this workflow;
-retention/deletion automation is not implemented.
+100 documents. Sources/rules are retained unless retention is explicitly enabled;
+audits and batch before/after evidence remain after purge. Restoring starts a
+fresh 365-day inactivity window; legal holds prevent automatic archive/purge.
 
 **Compatibility remains a release gate:** the baseline uses public
 Navy-maintained structural references and independently authored synthetic
@@ -54,9 +62,10 @@ tests use synthetic API contracts. Measured development timings are documented
 in the README, not production SLAs.
 
 Remaining scope: actual SCC/Viewer acceptance, agreed production latency
-targets, optional inventory linkage and inventory/pool/OS/application filters,
-and an approved retention lifecycle. Benchmark/release grouping is implemented;
-those advanced inventory filters are not. Existing inventory/eMASS exports
+targets, and trustworthy installed-product discovery/product-specific runners.
+Inventory links are optional and confirmed, not inferred; pool/OS filters use
+live inventory while application filtering uses declared checklist metadata.
+Existing inventory/eMASS exports
 remain separate and unchanged.
 
 ## Historical implementation assessment

@@ -4,6 +4,7 @@ import { FindingEntity } from '../models/Finding';
 import { MachineEntity } from '../models/Machine';
 import { StigBenchmarkEntity } from '../models/StigBenchmark';
 import { StigVersionEntity } from '../models/StigVersion';
+import { ProductEntity } from '../models/Product';
 import { computeMachineCompliance, recomputeMachineCompliance, loadMachineCompliance } from '../services/machineCompliance';
 
 const anyOf = (operator: any): string[] => operator?.value ?? [];
@@ -17,6 +18,7 @@ function fakeDataSource(data: {
   const saved: any[] = [];
   const repos = new Map<unknown, any>([
     [StigBenchmarkEntity, { find: async () => data.benchmarks }],
+    [ProductEntity, { find: async () => [] }],
     [StigVersionEntity, {
       find: async ({ where }: any) => data.versions.filter((v) => anyOf(where.id).includes(v.id)),
     }],
@@ -56,7 +58,7 @@ const controls = [
   control('c10-1', 'V-1', 'v10'), control('c10-5', 'V-5', 'v10'),
 ];
 const finding = (controlId: string, status: string, sourceType: string, machineId = 'm1') => ({
-  machineId, controlId, status, sourceType, updatedAt: new Date('2026-02-01T00:00:00Z'),
+  machineId, controlId, status, sourceType, updatedAt: new Date('2026-02-01T00:00:00Z'), reviewedAt: new Date(),
 });
 
 const windowsMachine = {
@@ -179,5 +181,31 @@ describe('computeMachineCompliance', () => {
     });
     const details = (await loadMachineCompliance(ds, [windowsMachine])).get('m1')!;
     expect(details.findings[0].severity).toBe('high');
+  });
+
+  it('exposes stale evidence without losing raw verdicts or refreshing restored scanner evidence', async () => {
+    const now = new Date('2026-07-01T00:00:00Z');
+    const { ds } = fakeDataSource({
+      benchmarks: [benchmark], versions, controls,
+      findings: [
+        { ...finding('c10-1', 'not_a_finding', 'powerstig'),
+          reviewedAt: new Date('2026-01-01T00:00:00Z'), updatedAt: now },
+        { ...finding('c10-5', 'not_applicable', 'manual'),
+          reviewedAt: new Date('2024-01-01T00:00:00Z'), manualAnswerScope: 'pool' },
+        { ...finding('c8-1', 'not_a_finding', 'powerstig'), reviewedAt: null },
+      ],
+    });
+    const detail = (await loadMachineCompliance(ds, [windowsMachine], now)).get('m1')!;
+    expect(detail.breakdown).toMatchObject({
+      score: 0, staleEvidence: 1, undatedEvidence: 0,
+      notApplicable: 1, notReviewed: 1, notEvaluated: 0, outOfScope: 1,
+    });
+    expect(detail.findings[0]).toMatchObject({
+      status: 'not_a_finding', effectiveStatus: 'not_reviewed', freshness: { state: 'stale' },
+    });
+    expect(detail.findings[1]).toMatchObject({
+      status: 'not_applicable', effectiveStatus: 'not_applicable', freshness: { state: 'manual' },
+    });
+    expect(detail.historicalFindings[0].controlId).toBe('c8-1');
   });
 });

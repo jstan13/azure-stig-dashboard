@@ -3,9 +3,14 @@ import { MachineEntity } from '../models/Machine';
 import { StigBenchmarkEntity } from '../models/StigBenchmark';
 import { StigVersionEntity } from '../models/StigVersion';
 import { StigAssessmentJobEntity } from '../models/StigAssessmentJob';
+import { ScapContentEntity } from '../models/ScapContent';
+import { ProductEntity } from '../models/Product';
 import { assessRequiredStig, AssessmentBusyError } from '../services/stigAssessmentService';
 import { processStigAssessmentJob, reconcileStigAssessmentJobs, runStigReassessments } from '../stigs/stigReassessmentQueue';
 import { resolveApplicableStigs } from '../services/stigApplicability';
+import { productSignature } from '../services/productCoverage';
+import { PublisherManifestEntity } from '../models/PublisherManifest';
+import { publisherFixture } from './fixtures/publisher';
 
 jest.mock('../services/stigAssessmentService', () => ({
   ...jest.requireActual('../services/stigAssessmentService'), assessRequiredStig: jest.fn(),
@@ -32,6 +37,8 @@ function fixture() {
   jest.spyOn(machineRepo, 'findOne').mockResolvedValue(machine);
   jest.spyOn(machineRepo, 'find').mockResolvedValue([machine]);
   jest.spyOn(ds.getRepository(StigBenchmarkEntity), 'find').mockResolvedValue([benchmark]);
+  jest.spyOn(ds.getRepository(ScapContentEntity), 'find').mockResolvedValue([]);
+  jest.spyOn(ds.getRepository(ProductEntity), 'find').mockResolvedValue([]);
   const jobRepo = ds.getRepository(StigAssessmentJobEntity);
   jest.spyOn(jobRepo, 'save').mockImplementation(async (value) => Object.assign(new StigAssessmentJobEntity(), value));
   jest.spyOn(jobRepo, 'find').mockResolvedValue([job]);
@@ -54,6 +61,49 @@ function fixture() {
 
 describe('durable current-release reassessment', () => {
   beforeEach(() => jest.clearAllMocks());
+
+  it('reconciles an explicit browser requirement but blocks execution when publisher trust is revoked', async () => {
+    const originalTrust = process.env.STIG_PUBLISHER_TRUST_JSON;
+    try {
+      const { ds, machine, benchmark, version, job, insert } = fixture();
+      machine.resourceId = '/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/host';
+      benchmark.benchmarkId = 'MS_Edge_STIG'; benchmark.title = 'Microsoft Edge STIG'; benchmark.category = 'Browser';
+      version.version = 'V2R4'; version.sourceHash = 'a'.repeat(64);
+      const proof = publisherFixture({
+        sourceUrl: 'https://dl.dod.cyber.mil/synthetic-edge.zip', sha256: version.sourceHash,
+        benchmarkId: benchmark.benchmarkId, version: version.version, kind: 'stig-archive',
+      });
+      version.publisherProvenance = proof;
+      const p = Object.assign(new ProductEntity(), {
+        id: 'browser', machineId: machine.id, resourceId: machine.resourceId, name: 'Microsoft Edge',
+        kind: 'software', source: 'change-tracking:synthetic', instanceKey: 'browser',
+        version: '131.0', publisher: 'Microsoft', state: 'observed', observedAt: new Date(),
+      });
+      p.binding = {
+        benchmarkId: benchmark.id, stigVersionId: version.id, scope: 'host',
+        inventorySignature: productSignature(p), powerStigModuleVersion: '4.30.0', scapConfigurationHash: null,
+        reviewedBy: 'reviewer', reviewedAt: new Date().toISOString(), notes: 'Explicit host-wide browser review',
+      };
+      jest.mocked(ds.getRepository(ProductEntity).find).mockResolvedValue([p]);
+      jest.spyOn(ds.getRepository(PublisherManifestEntity), 'findOne').mockResolvedValue(
+        Object.assign(new PublisherManifestEntity(), { id: proof.manifestSha256, envelope: proof.envelope }),
+      );
+      await reconcileStigAssessmentJobs(ds);
+      expect(insert.values).toHaveBeenCalledWith([{ machineId: machine.id, stigVersionId: version.id }]);
+      await processStigAssessmentJob(ds, job);
+      expect(job.status).toBe('completed');
+      expect(assessRequiredStig).toHaveBeenCalledWith(ds, machine, { benchmark, version });
+      jest.mocked(assessRequiredStig).mockClear();
+      process.env.STIG_PUBLISHER_TRUST_JSON = JSON.stringify({ publishers: [] });
+      await processStigAssessmentJob(ds, job);
+      expect(job.status).toBe('blocked');
+      expect(job.errorMessage).toMatch(/publisher/i);
+      expect(assessRequiredStig).not.toHaveBeenCalled();
+    } finally {
+      if (originalTrust === undefined) delete process.env.STIG_PUBLISHER_TRUST_JSON;
+      else process.env.STIG_PUBLISHER_TRUST_JSON = originalTrust;
+    }
+  });
 
   it('reconciles required versions idempotently without resetting completed jobs', async () => {
     const { ds, machine, version, insert } = fixture();
@@ -121,6 +171,32 @@ describe('durable current-release reassessment', () => {
     expect(assessRequiredStig).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])('runs approved Linux release work on a valid Azure target (Arc=%s)', async (arc) => {
+    const { ds, machine, benchmark, version, job } = fixture();
+    Object.assign(machine, {
+      osType: 'Linux', osVersion: 'Ubuntu 22.04 LTS', isArcConnected: arc,
+      subscriptionId: 'sub', resourceGroupName: 'rg', location: 'eastus',
+      resourceId: `/subscriptions/sub/resourceGroups/rg/providers/${arc ? 'Microsoft.HybridCompute/machines' : 'Microsoft.Compute/virtualMachines'}/host`,
+    });
+    Object.assign(benchmark, { benchmarkId: 'Ubuntu_22_STIG', title: 'Ubuntu 22 STIG', platform: 'Linux' });
+    jest.mocked(ds.getRepository(ScapContentEntity).find).mockResolvedValue([
+      Object.assign(new ScapContentEntity(), {
+        id: 'approved', stigVersionId: version.id, kind: 'official-disa',
+        sha256: 'a'.repeat(64), sourceUrl: 'https://dl.dod.cyber.mil/synthetic.xml',
+        publisherProvenance: {
+          state: 'verified', kind: 'scap-content', artifactSha256: 'a'.repeat(64),
+          sourceUrl: 'https://dl.dod.cyber.mil/synthetic.xml',
+        },
+      }),
+    ]);
+    await processStigAssessmentJob(ds, job);
+    expect(job.status).toBe('completed');
+    expect(assessRequiredStig).toHaveBeenCalledWith(ds, machine, { benchmark, version });
+    expect(ds.getRepository(ScapContentEntity).find).toHaveBeenCalledWith(expect.objectContaining({
+      where: { stigVersionId: version.id, status: 'approved' },
+    }));
+  });
+
   it.each(['inactive', 'superseded'])('does not execute %s work', async (reason) => {
     const { ds, machine, version, job } = fixture();
     if (reason === 'inactive') machine.isActive = false;
@@ -137,6 +213,17 @@ describe('durable current-release reassessment', () => {
     expect(job.status).toBe('failed');
     expect(job.errorMessage).toContain('permission denied');
     expect(job.completedAt).toBeNull();
+  });
+
+  it('records inventory lookup failures without aborting processing of the next independent job', async () => {
+    const { ds, job } = fixture();
+    jest.mocked(ds.getRepository(ProductEntity).find).mockRejectedValueOnce(new Error('Product inventory read failed'));
+    await processStigAssessmentJob(ds, job);
+    expect(job).toMatchObject({ status: 'failed', attempts: 0, errorMessage: 'Product inventory read failed' });
+    expect(assessRequiredStig).not.toHaveBeenCalled();
+    const next = Object.assign(new StigAssessmentJobEntity(), job, { id: 'next', status: 'pending' });
+    await processStigAssessmentJob(ds, next);
+    expect(next.status).toBe('completed');
   });
 
   it('postpones a busy scanner rather than reporting a successful assessment', async () => {

@@ -31,6 +31,7 @@ const NAV: NavGroup[] = [
       { key: 'overview',  label: 'Overview',         icon: 'ViewDashboard',    path: '/dashboard' },
       { key: 'explorer',  label: 'Cloud Explorer',   icon: 'AzureLogo',        path: '/explorer' },
       { key: 'inventory', label: 'Machine Inventory',icon: 'ServerEnviroment', path: '/inventory' },
+      { key: 'products', label: 'Product Coverage', icon: 'ProductList', path: '/products' },
       { key: 'groups',    label: 'Resource Groups',  icon: 'Group',            path: '/groups/all' },
       { key: 'pools',     label: 'Assessment Hierarchy', icon: 'BranchMerge',  path: '/pools' },
       ...(RUNTIME_CONFIG.CKLB_WORKSPACE_ENABLED
@@ -147,15 +148,18 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               display: 'flex', alignItems: 'center', gap: 8, color: '#fff',
               padding: '0 12px', height: HEADER_HEIGHT,
             }}
-            aria-label="Account menu"
+            aria-haspopup="menu"
+            aria-expanded={showMenu}
           >
             <Persona
+              aria-hidden="true"
               text={account?.name || account?.username || 'User'}
               size={PersonaSize.size28}
               hidePersonaDetails
               styles={{ root: { color: '#fff' } }}
             />
             {!compact && <span style={{ fontSize: 13 }}>{account?.name?.split(' ')[0] || 'Account'}</span>}
+            <span style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)' }}> account menu</span>
           </button>
           {showMenu && (
             <ContextualMenu

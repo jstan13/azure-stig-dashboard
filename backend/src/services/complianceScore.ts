@@ -12,8 +12,11 @@
  */
 
 import { fidelityOf } from '../scanning/sourceFidelity';
+import {
+  AUTOMATED_EVIDENCE_MAX_AGE_DAYS, currentFindingStatus, EvidenceFinding, evidenceFreshnessOf,
+} from './evidenceFreshness';
 
-export interface ScoredFinding {
+export interface ScoredFinding extends EvidenceFinding {
   /** Stable identity of the rule within a benchmark (same across versions). */
   scopeKey: string;
   status: string;
@@ -44,6 +47,12 @@ export interface ComplianceBreakdown {
   notReviewed: number;
   /** Expected rules with no stored result at all. */
   notEvaluated: number;
+  /** Automated results past their lifetime or without a trustworthy observation date. */
+  staleEvidence: number;
+  /** Subset of staleEvidence with missing, invalid or future observation dates. */
+  undatedEvidence: number;
+  evidenceMaxAgeDays: number;
+  asOf: string;
   /** Stored results for rules outside the applicable benchmark; not scored. */
   outOfScope: number;
   /** Denominator of the score. */
@@ -90,16 +99,20 @@ export function floorAverage(scores: number[]): number {
   return truncateScore(scores.every((score) => score >= 100) ? 100 : mean);
 }
 
-function updatedAtMs(finding: ScoredFinding): number {
-  return finding.updatedAt ? new Date(finding.updatedAt).getTime() || 0 : 0;
+function observedAtMs(finding: Omit<ScoredFinding, 'scopeKey'>, now: Date): number {
+  const freshness = evidenceFreshnessOf(finding, now);
+  if (freshness.observedAt) return Date.parse(freshness.observedAt);
+  return freshness.state === 'manual' && finding.updatedAt ? new Date(finding.updatedAt).getTime() || 0 : 0;
 }
 
 /** Which of two results for the same rule should represent it. */
-function isBetter(candidate: ScoredFinding, current: ScoredFinding): boolean {
+export function isBetterFinding(
+  candidate: Omit<ScoredFinding, 'scopeKey'>, current: Omit<ScoredFinding, 'scopeKey'>, now: Date,
+): boolean {
   if (!!candidate.preferred !== !!current.preferred) return !!candidate.preferred;
   const fidelityDelta = fidelityOf(candidate.sourceType) - fidelityOf(current.sourceType);
   if (fidelityDelta !== 0) return fidelityDelta > 0;
-  return updatedAtMs(candidate) > updatedAtMs(current);
+  return observedAtMs(candidate, now) > observedAtMs(current, now);
 }
 
 /**
@@ -111,11 +124,12 @@ function isBetter(candidate: ScoredFinding, current: ScoredFinding): boolean {
 export function summariseCompliance(
   findings: ScoredFinding[],
   expectedKeys: ReadonlySet<string> | null,
+  now = new Date(),
 ): ComplianceBreakdown {
   const best = new Map<string, ScoredFinding>();
   for (const finding of findings) {
     const current = best.get(finding.scopeKey);
-    if (!current || isBetter(finding, current)) best.set(finding.scopeKey, finding);
+    if (!current || isBetterFinding(finding, current, now)) best.set(finding.scopeKey, finding);
   }
 
   const breakdown: ComplianceBreakdown = {
@@ -127,6 +141,10 @@ export function summariseCompliance(
     notApplicable: 0,
     notReviewed: 0,
     notEvaluated: 0,
+    staleEvidence: 0,
+    undatedEvidence: 0,
+    evidenceMaxAgeDays: AUTOMATED_EVIDENCE_MAX_AGE_DAYS,
+    asOf: now.toISOString(),
     outOfScope: 0,
     scoredRules: 0,
     bySource: {},
@@ -138,7 +156,10 @@ export function summariseCompliance(
       breakdown.outOfScope++;
       continue;
     }
-    switch (finding.status) {
+    const freshness = evidenceFreshnessOf(finding, now);
+    if (freshness.state === 'stale' || freshness.state === 'unknown') breakdown.staleEvidence++;
+    if (freshness.state === 'unknown') breakdown.undatedEvidence++;
+    switch (currentFindingStatus(finding, freshness)) {
       case 'open': breakdown.open++; break;
       case 'not_a_finding': breakdown.notAFinding++; break;
       case 'not_applicable': breakdown.notApplicable++; break;

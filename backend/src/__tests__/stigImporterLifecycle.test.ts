@@ -8,6 +8,12 @@ import { importCatalogEntry } from '../stigs/stigImporter';
 import { downloadStigZip } from '../stigs/xccdfDownloader';
 import { rebuildControlMappings } from '../data/controlMappingSeeder';
 import { CatalogEntry } from '../stigs/stigCatalog';
+import { publisherFixture } from './fixtures/publisher';
+import { verifyConfiguredPublisherArtifact } from '../stigs/publisherProvenance';
+
+jest.mock('../stigs/publisherProvenance', () => ({
+  ...jest.requireActual('../stigs/publisherProvenance'), persistPublisherManifest: jest.fn().mockResolvedValue(undefined),
+}));
 
 jest.mock('../stigs/xccdfDownloader', () => ({ downloadStigZip: jest.fn() }));
 jest.mock('../data/controlMappingSeeder', () => ({
@@ -56,6 +62,9 @@ function fixture() {
     <Group id="V-1"><Rule id="SV-1r1_rule" severity="medium"><title>Rule</title></Rule></Group></Benchmark>`;
   jest.mocked(downloadStigZip).mockResolvedValue({
     xccdfXml: xml, sha256: 'a'.repeat(64), filename: entry.filename, fromCache: false,
+    publisherProvenance: publisherFixture({
+      sourceUrl: entry.downloadUrl, sha256: 'a'.repeat(64), benchmarkId: 'Example_STIG', version: 'V2R9', kind: 'stig-archive',
+    }),
   });
   const options = {
     dataSource: ds, expectedHash: 'a'.repeat(64), expectedBenchmarkId: benchmark.benchmarkId, expectedVersion: 'V2R9',
@@ -86,6 +95,9 @@ describe('transactional STIG import', () => {
       xccdfXml: field === 'benchmark' ? xml.replace('id="Example_STIG"', 'id="Other_STIG"')
         : field === 'version' ? xml.replace('V2R9', 'V2R8') : xml,
       sha256: field === 'hash' ? 'b'.repeat(64) : 'a'.repeat(64), filename: 'Example.zip', fromCache: false,
+      publisherProvenance: publisherFixture({
+        sourceUrl: entry.downloadUrl, sha256: 'a'.repeat(64), benchmarkId: 'Example_STIG', version: 'V2R9', kind: 'stig-archive',
+      }),
     });
     await expect(importCatalogEntry(entry, options)).rejects.toThrow();
     expect(ds.transaction).not.toHaveBeenCalled();
@@ -98,6 +110,17 @@ describe('transactional STIG import', () => {
     await expect(importCatalogEntry(entry, options)).rejects.toThrow('Refusing STIG downgrade');
     expect(ds.transaction).toHaveBeenCalledTimes(1);
     expect(controlRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('does not activate hash-pinned content after its publisher key is revoked', async () => {
+    const { ds, entry, options, previous } = fixture();
+    delete process.env.STIG_PUBLISHER_TRUST_JSON;
+    await expect(importCatalogEntry(entry, options)).rejects.toThrow('No trusted publisher keys');
+    expect(ds.transaction).not.toHaveBeenCalled();
+    expect(previous.status).toBe('active');
+    await expect(verifyConfiguredPublisherArtifact({
+      sourceUrl: entry.downloadUrl, sha256: options.expectedHash, kind: 'stig-archive',
+    })).rejects.toThrow('No trusted publisher keys');
   });
 
   it('propagates a transactional write failure without superseding the previous version or rebuilding mappings', async () => {
@@ -125,6 +148,9 @@ describe('transactional STIG import', () => {
     jest.mocked(downloadStigZip).mockResolvedValue({
       xccdfXml: xml.replace('Example_STIG', newId).replace('Example STIG', benchmark.title),
       sha256: 'a'.repeat(64), filename: entry.filename, fromCache: false,
+      publisherProvenance: publisherFixture({
+        sourceUrl: entry.downloadUrl, sha256: 'a'.repeat(64), benchmarkId: newId, version: 'V2R9', kind: 'stig-archive',
+      }),
     });
     const result = await importCatalogEntry(entry, {
       ...options, expectedBenchmarkId: newId, replacesBenchmarkId: benchmark.id,

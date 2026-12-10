@@ -85,6 +85,7 @@ interface PoolRollup {
   catIOpen: number; catIIOpen: number; catIIIOpen: number;
   notAFinding: number; notApplicable: number; notReviewed: number;
   notEvaluated: number;
+  staleEvidence: number;
 }
 
 function emptyRollup(): PoolRollup {
@@ -92,6 +93,7 @@ function emptyRollup(): PoolRollup {
     total: 0, open: 0, catIOpen: 0, catIIOpen: 0, catIIIOpen: 0,
     notAFinding: 0, notApplicable: 0, notReviewed: 0,
     notEvaluated: 0,
+    staleEvidence: 0,
   };
 }
 
@@ -107,6 +109,7 @@ async function poolCompliance(machines: MachineEntity[]) {
     r.notApplicable += b.notApplicable;
     r.notReviewed += b.notReviewed;
     r.notEvaluated += b.notEvaluated;
+    r.staleEvidence += b.staleEvidence;
     for (const f of detail.findings) {
       if (f.status !== 'open') continue;
       if (f.severity === 'high') r.catIOpen++;

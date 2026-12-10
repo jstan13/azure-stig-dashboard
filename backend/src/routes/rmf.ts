@@ -17,6 +17,7 @@ import {
 } from '../data/cciNistMapping';
 import { sendServerError } from '../middleware/errorHandler';
 import { requirePermission } from '../middleware/authz';
+import { withEvidenceFreshness } from '../services/evidenceFreshness';
 
 const router = Router();
 const isMock = () => process.env.MOCK_MODE === 'true';
@@ -69,9 +70,10 @@ router.get('/nist-crosswalk', requirePermission('dashboard:read'), async (req: R
     const controlRepo = AppDataSource.getRepository(ControlEntity);
 
     const qb = findingRepo.createQueryBuilder('f').leftJoinAndSelect('f.control', 'c');
-    if (status) qb.where('f.status = :status', { status });
     if (machineId) qb.andWhere('f.machineId = :machineId', { machineId });
-    const findings = await qb.getMany();
+    const now = new Date();
+    const findings = (await qb.getMany()).map((finding) => withEvidenceFreshness(finding, now))
+      .filter((finding) => !status || finding.effectiveStatus === status);
 
     // Group by NIST control
     const byControl: Record<string, { control: string; familyName: string; title: string; findings: any[] }> = {};
@@ -97,7 +99,9 @@ router.get('/nist-crosswalk', requirePermission('dashboard:read'), async (req: R
           severity:     f.severity,
           vulnId:       (control as any).vulnId,
           ruleTitle:    (control as any).title,
-          status:       f.status,
+          status:       f.effectiveStatus,
+          originalStatus: f.status,
+          freshness: f.freshness,
         });
       }
     }

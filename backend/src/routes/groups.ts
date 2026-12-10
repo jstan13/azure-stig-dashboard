@@ -9,6 +9,7 @@ import { MachineEntity } from '../models/Machine';
 import { ControlEntity } from '../models/Control';
 import { requirePermission } from '../middleware/authz';
 import { loadMachineCompliance } from '../services/machineCompliance';
+import { withEvidenceFreshness } from '../services/evidenceFreshness';
 
 const router = Router();
 
@@ -42,7 +43,11 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
     }
 
     const machineIds = machines.map((m: any) => m.id);
-    const allFindings = mockStore.findings.filter((f: any) => machineIds.includes(f.machineId));
+    const now = new Date();
+    const allFindings = mockStore.findings.filter((f: any) => machineIds.includes(f.machineId)).map((finding) => {
+      const current = withEvidenceFreshness(finding, now);
+      return { ...current, status: current.effectiveStatus };
+    });
 
     // Per-control rollup
     const controlRollup: Record<string, any> = {};
@@ -116,7 +121,7 @@ router.get('/:id/compliance', requirePermission('dashboard:read'), async (req, r
     const allFindings = machines.flatMap((machine) => {
       const detail = compliance.get(machine.id)!;
       return [
-        ...detail.findings,
+        ...detail.findings.map((finding) => ({ ...finding, status: finding.effectiveStatus })),
         ...detail.missingControls.map((control) => ({
           controlId: control.id, status: 'not_evaluated',
         })),

@@ -32,7 +32,7 @@ import { StigVersionEntity } from '../models/StigVersion';
 import { shouldReplaceFinding } from '../scanning/sourceFidelity';
 import {
   buildAssignmentName,
-  getVmGcComplianceReport,
+  getMachineGcComplianceReport,
   syncGcReportToDb,
 } from '../scanning/guestConfigDeployer';
 import { reapplyAllForMachine } from '../services/manualAnswers';
@@ -40,6 +40,7 @@ import { assessApplicableStigs, AssessmentSummary } from '../services/stigAssess
 import { loadMachineCompliance } from '../services/machineCompliance';
 import { logger } from '../utils/logger';
 import { randomUUID as uuidv4 } from 'crypto';
+import { refreshProductInventory } from '../services/productInventory';
 
 const MOCK_MODE = process.env.MOCK_MODE === 'true';
 
@@ -127,6 +128,8 @@ export class ScanOrchestrator {
       const reconcileInventory = shouldReconcileInventory(options);
       const machines = await persistMachines(rgResult.data, armByResourceId, reconcileInventory);
       logger.info(`[Orchestrator] Upserted ${machines.length} machine(s)`);
+      // Resource discovery is read-only and never creates software-install or compliance claims.
+      await refreshProductInventory(AppDataSource, machines, options);
 
       // ── Step 6: Normalize Policy + Defender results into Findings ──────
       const findingResults = await persistFindings(
@@ -341,6 +344,7 @@ async function persistMachines(
     if (osVersion) row.osVersion = osVersion;
     row.tags = e.tags ?? row.tags;
     row.isActive = true;
+    row.isArcConnected = /\/providers\/Microsoft\.HybridCompute\/machines\//i.test(resourceId);
     if (arm?.powerState || arm?.arcStatus) {
       row.status = (arm.powerState || arm.arcStatus) as string;
     }
@@ -406,6 +410,7 @@ async function persistFindings(
         controlId: mapping.controlId,
         status,
         sourceType: 'azure-policy',
+        reviewedAt: p.evaluatedAt ?? null,
         evidence: {
           policyDefinitionId: p.policyDefinitionId,
           policyDefinitionName: p.policyDefinitionName,
@@ -443,6 +448,7 @@ async function persistFindings(
         status,
         severity: (d.severity || 'medium').toLowerCase(),
         sourceType: 'defender',
+        reviewedAt: d.observedAt ?? null,
         evidence: {
           assessmentId: d.id,
           assessmentName: d.assessmentName,
@@ -450,6 +456,7 @@ async function persistFindings(
           status: d.status,
           severity: d.severity,
           remediation: d.remediationDescription,
+          observedAt: d.observedAt,
         },
       });
       total++;
@@ -470,6 +477,7 @@ async function upsertFinding(
     status: string;
     severity?: string;
     sourceType: string;
+    reviewedAt: Date | null;
     evidence: Record<string, any>;
   },
 ): Promise<FindingEntity> {
@@ -484,10 +492,13 @@ async function upsertFinding(
     if (!shouldReplaceFinding(existing.sourceType, data.sourceType)) {
       return existing;
     }
+    if (existing.sourceType === data.sourceType && existing.reviewedAt && data.reviewedAt
+      && existing.reviewedAt > data.reviewedAt) return existing;
     existing.status = data.status;
     if (data.severity) existing.severity = data.severity;
     existing.sourceType = data.sourceType;
     existing.evidence = data.evidence;
+    existing.reviewedAt = data.reviewedAt;
     return repo.save(existing);
   }
   const row = repo.create({
@@ -496,6 +507,7 @@ async function upsertFinding(
     status: data.status,
     severity: data.severity ?? 'medium',
     sourceType: data.sourceType,
+    reviewedAt: data.reviewedAt,
     evidence: data.evidence,
   });
   return repo.save(row);
@@ -633,7 +645,7 @@ async function resolveActiveStigVersion(
  * Pull the latest Azure Guest Configuration compliance report for each Azure VM
  * and sync it into Findings. Per-machine failures (e.g. GC not assigned) are
  * swallowed so a missing in-guest source degrades gracefully to control-plane
- * data. Arc-connected machines are covered by the PowerSTIG runner path.
+ * data. Both Azure VM and Arc report APIs are supported.
  */
 async function ingestGuestConfiguration(
   machines: MachineEntity[],
@@ -642,8 +654,9 @@ async function ingestGuestConfiguration(
   let synced = 0;
 
   for (const m of machines) {
-    // Only native Azure VMs expose the VM Guest Configuration report API here.
-    if (!m.resourceId.includes('/virtualMachines/')) continue;
+    const target = /\/providers\/Microsoft\.HybridCompute\/machines\//i.test(m.resourceId) ? 'arc'
+      : /\/providers\/Microsoft\.Compute\/virtualMachines\//i.test(m.resourceId) ? 'vm' : null;
+    if (!target) continue;
 
     const osKey = `${m.osType}|${m.osVersion ?? ''}`;
     let resolved = versionCache.get(osKey);
@@ -658,11 +671,12 @@ async function ingestGuestConfiguration(
         resolved.benchmarkId,
         resolved.version,
       );
-      const report = await getVmGcComplianceReport(
+      const report = await getMachineGcComplianceReport(
         m.subscriptionId,
         m.resourceGroupName,
         m.name,
         assignmentName,
+        target,
       );
       if (!report) continue;
 

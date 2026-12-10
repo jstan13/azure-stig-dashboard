@@ -3,16 +3,18 @@ import { ControlEntity } from '../models/Control';
 import { FindingEntity } from '../models/Finding';
 import { MachineEntity } from '../models/Machine';
 import { StigBenchmarkEntity } from '../models/StigBenchmark';
-import { ComplianceBreakdown, summariseCompliance } from './complianceScore';
+import { ProductEntity } from '../models/Product';
+import { ComplianceBreakdown, isBetterFinding, summariseCompliance } from './complianceScore';
 import { resolveRequiredStigs } from './stigApplicability';
-import { fidelityOf } from '../scanning/sourceFidelity';
+import { EvidenceFreshness, withEvidenceFreshness } from './evidenceFreshness';
 
 type ComplianceMachine = Pick<MachineEntity, 'id' | 'name' | 'osType' | 'osVersion' | 'isArcConnected'>;
+type AssessedFinding = FindingEntity & { freshness: EvidenceFreshness; effectiveStatus: string };
 
 export interface MachineComplianceDetails {
   breakdown: ComplianceBreakdown;
-  findings: FindingEntity[];
-  historicalFindings: FindingEntity[];
+  findings: AssessedFinding[];
+  historicalFindings: AssessedFinding[];
   storedFindings: number;
   missingControls: ControlEntity[];
   benchmarks: { id: string; title: string; version: string }[];
@@ -22,15 +24,17 @@ export interface MachineComplianceDetails {
 export async function loadMachineCompliance(
   ds: Pick<DataSource, 'getRepository'>,
   machines: ComplianceMachine[],
+  now = new Date(),
 ): Promise<Map<string, MachineComplianceDetails>> {
   const results = new Map<string, MachineComplianceDetails>();
   if (!machines.length) return results;
-  const [benchmarks, findings] = await Promise.all([
+  const [benchmarks, findings, products] = await Promise.all([
     ds.getRepository(StigBenchmarkEntity).find({ relations: ['versions'] }),
     ds.getRepository(FindingEntity).find({ where: { machineId: In(machines.map((m) => m.id)) } }),
+    ds.getRepository(ProductEntity).find({ where: { machineId: In(machines.map((m) => m.id)) } }),
   ]);
   const required = new Map(machines.map((machine) => [
-    machine.id, resolveRequiredStigs(benchmarks, machine),
+    machine.id, resolveRequiredStigs(benchmarks, machine, products.filter((product) => product.machineId === machine.id)),
   ]));
   const versionIds = [...new Set([...required.values()].flatMap((items) => items.map((item) => item.version.id)))];
   const controlIds = [...new Set(findings.map((finding) => finding.controlId))];
@@ -66,23 +70,19 @@ export async function loadMachineCompliance(
     const best = new Map<string, FindingEntity>();
     for (const finding of findingsByMachine.get(machine.id) ?? []) {
       const previous = best.get(finding.controlId);
-      const fidelityDelta = fidelityOf(finding.sourceType) - fidelityOf(previous?.sourceType);
-      if (!previous || fidelityDelta > 0
-        || (fidelityDelta === 0 && finding.updatedAt > previous.updatedAt)) {
+      if (!previous || isBetterFinding(finding, previous, now)) {
         best.set(finding.controlId, {
           ...finding,
           severity: controlsById.get(finding.controlId)?.severity ?? finding.severity,
         });
       }
     }
-    const stored = [...best.values()];
+    const stored = [...best.values()].map((finding) => withEvidenceFreshness(finding, now));
     // Control IDs are release-specific. An older result must never satisfy a new release.
     const breakdown = summariseCompliance(stored.map((finding) => ({
+      ...finding,
       scopeKey: finding.controlId,
-      status: finding.status,
-      sourceType: finding.sourceType,
-      updatedAt: finding.updatedAt,
-    })), expectedKeys);
+    })), expectedKeys, now);
     const assessed = new Set(stored.map((finding) => finding.controlId));
     results.set(machine.id, {
       breakdown,

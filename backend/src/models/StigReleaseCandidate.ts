@@ -3,6 +3,7 @@ import {
   Index, Unique, ManyToOne, JoinColumn,
 } from 'typeorm';
 import { StigBenchmarkEntity } from './StigBenchmark';
+import type { PublisherProvenance } from './PublisherManifest';
 
 export type StigReleaseStatus =
   | 'ready'
@@ -36,6 +37,7 @@ export class StigReleaseCandidateEntity {
   @Column({ type: 'text' }) downloadUrl!: string;
   @Column() filename!: string;
   @Column({ length: 64 }) sourceHash!: string;
+  @Column({ type: 'jsonb', nullable: true }) publisherProvenance!: PublisherProvenance | null;
   @Column({ type: 'varchar', nullable: true }) validatedBenchmarkId!: string | null;
   @Column({ type: 'varchar', default: 'ready' }) status!: StigReleaseStatus;
   @Column({ default: 0 }) addedRules!: number;

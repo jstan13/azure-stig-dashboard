@@ -427,6 +427,7 @@ export function seedMock(store: any): void {
           ? `Control ${control.vulnId ?? control.id} failed automated evaluation.`
           : '',
         sourceType: 'powerstig',
+        reviewedAt: new Date().toISOString(),
         evidence: status !== 'not_a_finding'
           ? null
           : { checkType: control.checkType, evaluatedAt: new Date().toISOString() },

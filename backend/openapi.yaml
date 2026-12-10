@@ -15,6 +15,323 @@ security:
   - bearerAuth: []
 
 paths:
+  /products:
+    get:
+      tags: [Products]
+      summary: Read paginated Azure/Arc resource and installed-product coverage
+      description: Requires global dashboard:read. Inventory is not compliance evidence. A partial page never advertises an executable evaluator; use the machine-scoped view to validate all sibling instances. Mock mode returns explicitly incomplete guest inventory.
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1, maximum: 100000, default: 1 } }
+        - { name: pageSize, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        '200': { description: 'data, supportedEvaluators, boundary, total, page and pageSize; each observation has identity, freshness, inventorySignature, applicability, assessmentStatus and explicit coverage reasons' }
+        '400': { description: Invalid pagination }
+        '403': { description: Global dashboard read access required }
+  /products/machine/{machineId}:
+    get:
+      tags: [Products]
+      summary: Read machine-scoped product observations and assessment gaps
+      description: Requires dashboard:read scoped to the exact machine. Includes all sibling instances for conservative evaluator eligibility; discovery never creates a compliance pass or Not Applicable decision.
+      parameters:
+        - { name: machineId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Product observations, feed availability, reviewed bindings and explicit evaluator boundaries }
+        '400': { description: Invalid machine ID }
+        '403': { description: Machine read access required }
+        '404': { description: Machine not found }
+  /products/releases:
+    get:
+      tags: [Products]
+      summary: List imported non-OS releases available for explicit inventory applicability review
+      description: Requires stig:import. A release appearing here is not proof of an executable evaluator or a product match.
+      responses:
+        '200': { description: Exact benchmark/release UUIDs, platform, publisher-verified SCAP configurations and optional powerStigModuleVersion browser candidate; mock review is unavailable }
+  /products/discover:
+    post:
+      tags: [Products]
+      summary: Refresh read-only cloud and existing guest-product inventory feeds
+      description: Requires collection:manage. Queries Resource Graph and optionally existing Log Analytics ConfigurationData; does not execute remotely, install software, enable collection or provision resources. Per-feed failures remain explicit.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                subscriptionIds:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { type: string, format: uuid }
+      responses:
+        '200': { description: Feed results and remoteExecution false; mock mode performs no Azure requests }
+        '400': { description: Invalid inventory scope }
+        '403': { description: Collection management permission required }
+  /products/{productId}/applicability:
+    parameters:
+      - { name: productId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      tags: [Products]
+      summary: Explicitly review an exact inventory identity and imported non-OS release
+      description: |
+        Requires stig:import. Rejects changed inventory signatures and invalid
+        release identities. Review and audit commit together. Automatic
+        evaluation requires current trustworthy versioned inventory, exact
+        Azure/Arc target identity, host scope and unambiguous sibling instances.
+        Linux requires an unchanged publisher-verified approved SCAP configuration.
+        Windows Chrome/Edge/Firefox requires an explicit powerStigModuleVersion pin,
+        exact shipped benchmark/release and currently verifiable retained publisher
+        proof. The two evaluator selections are mutually exclusive. No browser
+        module is installed or updated; PowerSTIG must already be present.
+        Firefox V6R6/V6R7 uses only the standard 64-bit Program Files installation;
+        missing/ambiguous installations and failed or missing autoconfiguration
+        prerequisites block the audit instead of proving compliance.
+        Omitted/null evaluator fields never opt existing reviews into execution.
+        Unsupported bindings remain Not Reviewed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [benchmarkId, stigVersionId, inventorySignature, notes, scope, scapConfigurationHash, approvalConfirmed]
+              properties:
+                benchmarkId: { type: string, format: uuid, description: Imported benchmark database UUID, not its textual benchmark identifier }
+                stigVersionId: { type: string, format: uuid }
+                inventorySignature: { type: string, pattern: '^[a-f0-9]{64}$' }
+                notes: { type: string, minLength: 20, maxLength: 4000 }
+                scope: { type: string, enum: [host, instance] }
+                scapConfigurationHash: { type: string, nullable: true, pattern: '^[a-f0-9]{64}$' }
+                powerStigModuleVersion: { type: string, nullable: true, enum: ['4.30.0', null], description: Explicit opt-in for pinned Windows browser assessment; omit/null for no PowerSTIG evaluator. Cannot combine with scapConfigurationHash. }
+                approvalConfirmed: { type: boolean, enum: [true] }
+      responses:
+        '200': { description: Reviewed product coverage; does not create compliant findings }
+        '400': { description: Invalid review or unsupported requested automatic evaluator scope }
+        '403': { description: Content review permission required }
+        '404': { description: Product not found }
+        '409': { description: Inventory identity changed or persistent review unavailable in mock mode }
+    delete:
+      tags: [Products]
+      summary: Withdraw reviewed product applicability without deleting historical findings
+      description: Requires stig:import. Clears the binding and retains the withdrawal reason and previous binding in audit history.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                reason: { type: string, minLength: 20, maxLength: 4000 }
+      responses:
+        '200': { description: 'applicability unknown, assessmentStatus not_reviewed, findingsPreserved true' }
+        '400': { description: Invalid product ID or withdrawal reason }
+        '403': { description: Content review permission required }
+        '404': { description: Product not found }
+        '409': { description: Persistent review unavailable in mock mode }
+  /stigs/publisher-trust:
+    get:
+      tags: [STIGs]
+      summary: Read the mandatory publisher verification configuration status
+      description: Requires dashboard:read. Exposes configured public authority identities only, never private material. Configured does not certify key ownership, publisher feed availability or compatibility. Missing trust blocks all new activation; no team-signing fallback.
+      responses:
+        '200':
+          description: Configuration state and an explicit blocked reason when no trust anchors are configured
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [required, configured, state, publishers]
+                properties:
+                  required: { type: boolean, enum: [true] }
+                  configured: { type: boolean }
+                  state: { type: string, enum: [blocked, configured] }
+                  reason: { type: string }
+                  manifestConfigured: { type: boolean }
+                  publishers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kid: { type: string }
+                        publisher: { type: string }
+                        alg: { type: string, enum: [RS256, ES256, EdDSA] }
+        '409': { description: Invalid publisher trust configuration }
+  /stigs/publisher-manifests/{hash}:
+    get:
+      tags: [STIGs]
+      summary: Download the retained publisher-signed proof for independent verification
+      description: Requires dashboard:read. Returns the original compact JWS after checking its stored SHA-256. Retrieval alone does not assert current trust or manifest validity.
+      parameters:
+        - { name: hash, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{64}$' } }
+      responses:
+        '200':
+          description: Original signed manifest
+          content:
+            application/jose:
+              schema: { type: string }
+        '400': { description: Invalid digest }
+        '404': { description: Proof not found }
+        '409': { description: Persistent proofs unavailable in demo mode }
+        '500': { description: Stored proof digest mismatch }
+  /machines/{machineId}/findings/{findingId}/history:
+    get:
+      tags: [Machines]
+      summary: Read append-only evidence history for an exact-release rule
+      description: |
+        Requires dashboard:read scoped to the machine. The finding identifies its
+        release-specific control; all recorded sources for that machine/control
+        are returned, including removed result rows. Does not merge other releases.
+        Raw snapshots and historical rule identity are preserved. Effective statuses
+        apply evidence freshness only, not cross-source precedence or overall scoring.
+        Expiry is derived only within a revision's lifetime and is not host drift.
+        Existing data starts with an explicitly labelled baseline; no older events
+        are invented. Pass the returned asOf unchanged when following nextCursor.
+      parameters:
+        - { name: machineId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: findingId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: pageSize, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - name: beforeId
+          in: query
+          description: nextCursor from the preceding page, as a decimal string no larger than 9223372036854775807
+          schema: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+        - name: asOf
+          in: query
+          description: ISO timestamp at or before now; defaults to server request time
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Newest-first recorded revisions and separately derived expiry information
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pageSize, asOf, nextCursor, coverage, scope]
+                properties:
+                  pageSize: { type: integer }
+                  asOf: { type: string, format: date-time }
+                  nextCursor: { type: string, nullable: true }
+                  scope:
+                    type: object
+                    properties:
+                      machineId: { type: string, format: uuid }
+                      controlId: { type: string, description: Immutable release-specific imported control identity }
+                  coverage:
+                    type: object
+                    nullable: true
+                    properties:
+                      startedAt: { type: string, format: date-time }
+                      startsWithBaseline: { type: boolean }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, findingId, recordedAt, operation, kind, before, after, expiry]
+                      properties:
+                        id: { type: string, description: Bigint journal identity; never parse as a JavaScript number }
+                        findingId: { type: string, format: uuid }
+                        recordedAt: { type: string, format: date-time }
+                        operation: { type: string, enum: [baseline, insert, update, delete] }
+                        kind:
+                          type: string
+                          enum: [history_started, finding_removed, human_review, initial_observation, source_changed, automated_verdict_changed, observation]
+                        before: { type: object, nullable: true, description: 'Full prior finding snapshot plus freshness-adjusted effectiveStatus; null on initial capture' }
+                        after: { type: object, nullable: true, description: 'Full new finding snapshot plus freshness-adjusted effectiveStatus; null on deletion' }
+                        control: { type: object, nullable: true, description: 'Rule/version/source-hash identity captured at write time, independent of later catalog edits' }
+                        expiry:
+                          type: object
+                          nullable: true
+                          properties:
+                            kind: { type: string, enum: [evidence_expired] }
+                            at: { type: string, format: date-time }
+                            fromStatus: { type: string }
+                            toStatus: { type: string }
+        '400': { description: Invalid IDs, page size, bigint cursor or future/invalid reference time }
+        '401': { description: Authentication required }
+        '403': { description: Machine-scoped dashboard:read permission required }
+        '404': { description: Machine or matching finding/journal anchor not found }
+        '409': { description: 'HISTORY_UNAVAILABLE in demo mode or when capture is not installed' }
+        '500': { description: Journal/database read failed; never replaced with an empty successful timeline }
+  /stigs/{benchmarkId}/scap-content/{versionId}:
+    parameters:
+      - { name: benchmarkId, in: path, required: true, schema: { type: string }, description: Imported Linux benchmark identity }
+      - { name: versionId, in: path, required: true, schema: { type: string, format: uuid }, description: Exact imported release UUID }
+    get:
+      tags: [Linux SCAP]
+      summary: List executable SCAP approvals and exact-release control identities
+      description: Requires dashboard:read. Returns registered pack metadata including publisherProvenance, publisherTrust configuration status, mappings, releaseSourceHash and a controls mapping template. Null legacy provenance is explicitly unverified and ineligible for execution. Pinned XML and SAS credentials are never returned.
+      responses:
+        '200': { description: Approval/revocation history and exact imported control identities }
+        '404': { description: Benchmark or release not found }
+        '409': { description: Persistent review is unavailable in mock mode }
+  /stigs/{benchmarkId}/scap-content/{versionId}/preview:
+    parameters:
+      - { name: benchmarkId, in: path, required: true, schema: { type: string } }
+      - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [Linux SCAP]
+      summary: Validate self-contained executable SCAP and preview exact-release coverage
+      description: Requires stig:import. Does not fetch the provenance URL or persist content. Rejects manual-only, wrong-release/profile/mapping, malformed or external-dependency XML. Returns configurationHash for deliberate approval; uncovered controls remain required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LinuxScapReview' }
+      responses:
+        '200': { description: 'Content sha256, configurationHash, exact mappings, covered/total/executable/selected rule counts and uncoveredControls' }
+        '400': { description: Invalid or unsupported executable content/configuration }
+        '403': { description: Requires stig:import }
+        '404': { description: Exact imported release not found }
+  /stigs/{benchmarkId}/scap-content/{versionId}/approve:
+    parameters:
+      - { name: benchmarkId, in: path, required: true, schema: { type: string } }
+      - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [Linux SCAP]
+      summary: Explicitly approve unchanged hash-pinned executable SCAP
+      description: Requires stig:import plus a genuine publisher signature binding the exact self-contained XML hash, imported benchmark and release. Signature proof, approval and audit commit atomically. Reviewer approval or checksums cannot substitute for publisher verification. The authenticated reviewer, source, release/content/configuration hashes, profile and full rule mapping are retained. Only publisher-verified approvals are executable. Official DISA approvals take priority over alternatives; newest approval wins within each kind. Linux non-OS releases additionally require reviewed exact host inventory binding at assessment time. Wakes applicable release reassessment jobs.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/LinuxScapReview' }
+                - type: object
+                  required: [previewHash, approvalConfirmed]
+                  properties:
+                    previewHash: { type: string, pattern: '^[a-f0-9]{64}$', description: configurationHash from the unchanged validation preview }
+                    approvalConfirmed: { type: boolean, enum: [true] }
+      responses:
+        '201': { description: Approved pack metadata and exact coverage; no XML or SAS secrets }
+        '400': { description: Invalid content or review input }
+        '403': { description: Requires stig:import }
+        '409': { description: 'Missing/invalid publisher verification, missing explicit consent, changed preview hash, or mock mode' }
+  /stigs/{benchmarkId}/scap-content/{versionId}/{contentId}/revoke:
+    parameters:
+      - { name: benchmarkId, in: path, required: true, schema: { type: string } }
+      - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: contentId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [Linux SCAP]
+      summary: Revoke executable content approval with an audited reason
+      description: Requires stig:import. Serializes with finding ingestion; a revoked in-flight pack cannot persist results. Historical evidence and artifact identity are retained, not deleted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 10, maxLength: 4000 }
+      responses:
+        '200': { description: Approval revoked (idempotent) }
+        '400': { description: Invalid IDs or revocation reason }
+        '403': { description: Requires stig:import }
+        '404': { description: Exact imported release or pack not found }
   /gpo/settings:
     get:
       summary: GPO lifecycle settings — discovery mode (manual or scheduled), schedule, carry-forward mode, soak, approvers
@@ -282,15 +599,345 @@ paths:
         '200':
           description: OK
 
+  /checklists/config:
+    get:
+      summary: CKLB workspace availability, limits, authorized collections and retention policy
+      description: Requires authentication. Available even when the workspace is disabled; available is false in demo mode or without initialized PostgreSQL. Retention is disabled by default.
+      tags: [Checklists]
+      responses:
+        '200': { description: "enabled, available, limits, collections, pools, canImport, canImportGlobally, canManageLifecycle and retention" }
+        '401': { description: Authentication required }
+
+  /checklists:
+    get:
+      summary: List authorized imported CKLB documents
+      description: |
+        Requires dashboard:read within each checklist's Collection boundary.
+        All workspace operations except config require CKLB_WORKSPACE_ENABLED=true
+        and initialized PostgreSQL. Disabled returns 404 FEATURE_DISABLED;
+        demo/uninitialized storage returns 503 DATABASE_REQUIRED. Links never
+        change Collection authorization, inventory, scanner findings or inherited answers.
+        All responses use Cache-Control no-store.
+      tags: [Checklists]
+      parameters:
+        - { $ref: '#/components/parameters/ChecklistOffset' }
+        - { $ref: '#/components/parameters/ChecklistLimit' }
+        - { $ref: '#/components/parameters/ChecklistSearch' }
+        - { $ref: '#/components/parameters/ChecklistMachine' }
+        - { $ref: '#/components/parameters/ChecklistPool' }
+        - { $ref: '#/components/parameters/ChecklistOs' }
+        - { $ref: '#/components/parameters/ChecklistApplication' }
+        - { $ref: '#/components/parameters/ChecklistLinkState' }
+        - { $ref: '#/components/parameters/ChecklistLifecycle' }
+      responses:
+        '200': { description: "data (documents with reviewedCount), total, offset and limit; active documents by default" }
+        '400': { description: Invalid filters }
+        '403': { description: Not authorized }
+        '404': { description: Workspace disabled }
+        '503': { description: PostgreSQL required }
+
+  /checklists/import-preview:
+    post:
+      summary: Validate every uploaded CKLB and preview duplicates without importing
+      description: Requires findings:write in the requested Collection, or global permission when collectionId is null. Native CKLB 1.0 or documented unversioned shape only; not CKL XML or arbitrary JSON. At most 100 files, 10 MiB per file and 100 MiB total UTF-8 content.
+      tags: [Checklists]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [collectionId, files]
+              properties:
+                collectionId: { type: string, format: uuid, nullable: true }
+                files: { $ref: '#/components/schemas/ChecklistUploadFiles' }
+      responses:
+        '200': { description: "previewHash, valid and files; each file has index, filename, hash, outcome (valid/duplicate/invalid), existingId, message, hostName, formatVersion, benchmarks and rules" }
+        '400': { description: Invalid request or Collection }
+        '403': { description: No write access to the requested boundary }
+        '413': { description: Upload size limit exceeded }
+
+  /checklists/imports:
+    post:
+      summary: Confirm a previously previewed CKLB import atomically
+      description: Requires findings:write. Submit the same collectionId and files plus the preview hash and explicit confirmation of source retention. Invalid files or a stale preview reject the entire import; duplicates are not reimported. No inventory links are created automatically.
+      tags: [Checklists]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [collectionId, files, previewHash, confirmed]
+              properties:
+                collectionId: { type: string, format: uuid, nullable: true }
+                files: { $ref: '#/components/schemas/ChecklistUploadFiles' }
+                previewHash: { $ref: '#/components/schemas/ChecklistHash' }
+                confirmed: { type: boolean, enum: [true] }
+      responses:
+        '200': { description: "files with filename, checklistId and outcome (imported/duplicate)" }
+        '400': { description: Invalid file or missing confirmation }
+        '403': { description: No write access }
+        '409': { description: STALE_PREVIEW; preview the unchanged upload again }
+        '413': { description: Upload size limit exceeded }
+
+  /checklists/groups:
+    get:
+      summary: Group checklist instances by exact benchmark and release
+      tags: [Checklists]
+      parameters:
+        - { $ref: '#/components/parameters/ChecklistMachine' }
+        - { $ref: '#/components/parameters/ChecklistPool' }
+        - { $ref: '#/components/parameters/ChecklistOs' }
+        - { $ref: '#/components/parameters/ChecklistApplication' }
+        - { $ref: '#/components/parameters/ChecklistLinkState' }
+        - { $ref: '#/components/parameters/ChecklistLifecycle' }
+      responses:
+        '200': { description: "data with key, id, title, version, releaseInfo and checklists count; requires dashboard:read" }
+
+  /checklists/rules:
+    get:
+      summary: List exact rule identities in a selected benchmark group
+      tags: [Checklists]
+      parameters:
+        - { name: benchmarkKey, in: query, required: true, schema: { $ref: '#/components/schemas/ChecklistHash' } }
+        - { $ref: '#/components/parameters/ChecklistOffset' }
+        - { $ref: '#/components/parameters/ChecklistLimit' }
+        - { $ref: '#/components/parameters/ChecklistSearch' }
+        - { $ref: '#/components/parameters/ChecklistMachine' }
+        - { $ref: '#/components/parameters/ChecklistPool' }
+        - { $ref: '#/components/parameters/ChecklistOs' }
+        - { $ref: '#/components/parameters/ChecklistApplication' }
+        - { $ref: '#/components/parameters/ChecklistLinkState' }
+        - { $ref: '#/components/parameters/ChecklistLifecycle' }
+      responses:
+        '200': { description: "data with key, ruleId, vulnId, ruleVersion, title and instances; hasMore, offset and limit; requires dashboard:read" }
+        '400': { description: Invalid benchmarkKey or filters }
+
+  /checklists/targets:
+    get:
+      summary: Compare explicitly selectable instances of one exact rule
+      tags: [Checklists]
+      parameters:
+        - { name: ruleKey, in: query, required: true, schema: { $ref: '#/components/schemas/ChecklistHash' } }
+        - { $ref: '#/components/parameters/ChecklistOffset' }
+        - { $ref: '#/components/parameters/ChecklistLimit' }
+        - { $ref: '#/components/parameters/ChecklistSearch' }
+        - { $ref: '#/components/parameters/ChecklistMachine' }
+        - { $ref: '#/components/parameters/ChecklistPool' }
+        - { $ref: '#/components/parameters/ChecklistOs' }
+        - { $ref: '#/components/parameters/ChecklistApplication' }
+        - { $ref: '#/components/parameters/ChecklistLinkState' }
+        - { $ref: '#/components/parameters/ChecklistLifecycle' }
+      responses:
+        '200': { description: "data (rule projections with owning checklist), total, offset and limit; requires dashboard:read. A page is not an implicit selection." }
+        '400': { description: Invalid ruleKey or filters }
+
+  /checklists/inventory:
+    get:
+      summary: Search authorized active Azure or Arc machines or suggest hostname matches
+      description: Requires dashboard:read. An empty search with checklistId suggests exact host/FQDN matches but never links automatically. A supplied search matches name/resource ID. Suggestions do not change checklist authorization.
+      tags: [Checklists]
+      parameters:
+        - { name: search, in: query, schema: { type: string, maxLength: 200, default: '' } }
+        - { name: checklistId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: "data (up to 100 machines with id, name, resourceId, osType, osVersion) and hasMore" }
+        '403': { description: Checklist not readable }
+        '404': { description: Checklist not found }
+
+  /checklists/{id}/inventory-link:
+    patch:
+      summary: Explicitly confirm a checklist inventory link or unlink
+      description: Requires findings:write in the checklist boundary. A non-null machine must be active, Azure/Arc-connected and readable by the actor. Archived checklists must first be restored.
+      tags: [Checklists]
+      parameters:
+        - { $ref: '#/components/parameters/ChecklistId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [machineId, revision, confirmed]
+              properties:
+                machineId: { type: string, format: uuid, nullable: true, description: Null explicitly unlinks }
+                revision: { type: integer, minimum: 0 }
+                confirmed: { type: boolean, enum: [true] }
+      responses:
+        '200': { description: Updated checklist including revision, machineId, linkedBy and linkedAt }
+        '400': { description: Invalid input or missing confirmation }
+        '403': { description: Checklist not writable or inventory target not readable }
+        '404': { description: Checklist not found }
+        '409': { description: STALE_PREVIEW or CHECKLIST_ARCHIVED }
+
+  /checklists/retention:
+    get:
+      summary: Preview retention eligibility without changing documents
+      description: Requires global collection:manage. Reports candidates even while automation is disabled. Policy is disabled by default; when enabled, archive after 365 inactive days, allow 30 archived days to restore, then purge. Legal holds are excluded; automation processes at most 100 documents each hourly pass.
+      tags: [Checklists]
+      responses:
+        '200': { description: "enabled, inactiveDays, graceDays, batchSize, checkedAt, archiveCandidates, purgeCandidates and held" }
+        '403': { description: Global administration required }
+
+  /checklists/{id}/lifecycle:
+    post:
+      summary: Archive, restore or change a legal hold with explicit confirmation
+      description: Requires global collection:manage and the current revision. A reason is mandatory. A legal hold prevents archive and automatic purge. Restore resets assessment inactivity. Purged sources cannot be restored; removing an expired archived hold can make it immediately purge-eligible.
+      tags: [Checklists]
+      parameters:
+        - { $ref: '#/components/parameters/ChecklistId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [action, reason, revision, confirmed]
+                  properties:
+                    action: { type: string, enum: [archive, restore] }
+                    reason: { type: string, minLength: 1, maxLength: 2000 }
+                    revision: { type: integer, minimum: 0 }
+                    confirmed: { type: boolean, enum: [true] }
+                - type: object
+                  additionalProperties: false
+                  required: [action, enabled, reason, revision, confirmed]
+                  properties:
+                    action: { type: string, enum: [hold] }
+                    enabled: { type: boolean }
+                    reason: { type: string, minLength: 1, maxLength: 2000 }
+                    revision: { type: integer, minimum: 0 }
+                    confirmed: { type: boolean, enum: [true] }
+      responses:
+        '200': { description: Updated checklist with incremented revision }
+        '400': { description: Invalid action, text or missing confirmation }
+        '403': { description: Global administration required }
+        '404': { description: Checklist not found or purged }
+        '409': { description: Stale revision, legal hold or incompatible archive state }
+
+  /checklists/assessment-preview:
+    post:
+      summary: Preview before/after changes to explicitly selected rule-instance UUIDs
+      description: Requires findings:write for every owning checklist boundary. At most 1000 targets; exact compatible rule identities only. Nothing is written and no inventory, scanner or inherited-answer records are changed. Archived sources must be restored.
+      tags: [Checklists]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChecklistAssessment' }
+      responses:
+        '200': { description: "previewHash, targets with before/after states, selected, changes and reviewed counts" }
+        '400': { description: Invalid assessment or incompatible target selection }
+        '403': { description: A selected checklist is not writable }
+        '409': { description: A selected checklist is archived }
+
+  /checklists/assessments:
+    post:
+      summary: Atomically commit a confirmed assessment preview
+      description: Requires findings:write. The preview is bound to the actor, exact targets, proposed fields and current revisions. Changes invalidate it. requestId is an idempotency UUID; reusing it for different input is rejected. Previously reviewed answers require overwriteReviewed=true. Audit failure rolls back the entire transaction.
+      tags: [Checklists]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChecklistAssessmentCommit' }
+      responses:
+        '200': { description: "batch, applied and idempotent" }
+        '400': { description: Invalid assessment or missing confirmation }
+        '403': { description: Selected checklist not writable }
+        '409': { description: Stale preview, request ID conflict, unconfirmed reviewed-answer overwrite or archived target }
+
+  /checklists/batches:
+    get:
+      summary: List readable immutable assessment batches and undo eligibility
+      description: Requires dashboard:read. Pagination precedes authorization filtering, so a page may be empty with hasMore=true. Purged source boundaries are not visible to scoped readers; global readers can see retained batch evidence and purgedChecklistIds. Archived or purged sources cannot be undone.
+      tags: [Checklists]
+      parameters:
+        - { $ref: '#/components/parameters/ChecklistOffset' }
+        - { $ref: '#/components/parameters/ChecklistLimit' }
+      responses:
+        '200': { description: "data including canUndo and purgedChecklistIds, hasMore, offset and limit" }
+
+  /checklists/batches/{id}/undo:
+    post:
+      summary: Atomically undo an unchanged assessment batch
+      description: Requires findings:write for every target. Intervening changes, archived or purged sources reject the entire undo. Before/after evidence and audit remain; repeating a completed undo is idempotent.
+      tags: [Checklists]
+      parameters:
+        - { $ref: '#/components/parameters/ChecklistId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirmed]
+              properties:
+                confirmed: { type: boolean, enum: [true] }
+      responses:
+        '200': { description: "batch and idempotent" }
+        '400': { description: Missing confirmation }
+        '403': { description: Target not writable }
+        '404': { description: Batch not found }
+        '409': { description: Target changed, archived or purged }
+
+  /checklists/exports:
+    post:
+      summary: Export exactly selected checklist documents as a ZIP
+      description: Requires export:generate in every source boundary. Exports up to 100 explicit checklist UUIDs, including archived sources, preserving native CKLB identities and unrelated fields while applying saved assessments. Does not refresh inactivity or modify scan findings. ZIP generation is transactional.
+      tags: [Checklists]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [checklistIds]
+              properties:
+                checklistIds: { type: array, minItems: 1, maxItems: 100, items: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: ZIP archive of selected CKLB documents
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        '403': { description: A selected checklist is not exportable by the actor }
+        '404': { description: A selected source is missing or purged }
+        '413': { description: Rendered CKLB content exceeds 100 MiB; select a smaller explicit set }
+
+  /checklists/{id}/download:
+    get:
+      summary: Download a single assessed native CKLB, including archived documents
+      tags: [Checklists]
+      parameters:
+        - { $ref: '#/components/parameters/ChecklistId' }
+      responses:
+        '200':
+          description: Native assessed CKLB; requires export:generate in the source boundary
+          content:
+            application/json:
+              schema: { type: string, format: binary }
+        '403': { description: Source not exportable by the actor }
+        '404': { description: Source not found or purged }
+
   /machines:
     get:
       summary: List machines
+      description: Current compliance is recalculated at read time. Automated evidence expires at 90 days; stale or undated automated passes and N/A results count as Not Reviewed.
       tags: [Machines]
       parameters:
         - { name: q, in: query, schema: { type: string }, description: Search name / resource group }
         - { name: status, in: query, schema: { type: string } }
         - { name: subscriptionId, in: query, schema: { type: string } }
         - { name: resourceGroup, in: query, schema: { type: string } }
+        - { name: findingStatus, in: query, schema: { type: string, enum: [open, not_evaluated, stale] }, description: "stale selects machines with expired or unknown-age automated evidence" }
         - { name: page, in: query, schema: { type: integer, default: 1 } }
         - { name: pageSize, in: query, schema: { type: integer, default: 20 } }
       responses:
@@ -311,7 +958,25 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
-        '200': { description: OK }
+        '200':
+          description: Stored verdicts plus effective current verdicts and evidence age. Human decisions do not automatically expire.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/Machine' }
+                  - type: object
+                    properties:
+                      findings: { type: array, items: { $ref: '#/components/schemas/Finding' } }
+                      historicalFindings: { type: array, items: { $ref: '#/components/schemas/Finding' } }
+                      summary:
+                        allOf:
+                          - { $ref: '#/components/schemas/ComplianceCounts' }
+                          - type: object
+                            properties:
+                              total: { type: integer }
+                              complianceScore: { type: number }
+                              scoreBasis: { type: string, enum: [benchmark, findings] }
         '404': { description: Not found }
 
   /groups/{id}/compliance:
@@ -326,6 +991,17 @@ paths:
   /export/checklist:
     post:
       summary: Export machine checklist
+      description: |
+        Requires machine-scoped export:generate. Exports every required control
+        of the exact selected installed releases without changing stored findings.
+        Missing rules are Not Reviewed; releases never borrow each other's findings.
+        Stale/undated automated passes and N/A results become Not Reviewed, with
+        the stored verdict and observation time retained in comments.
+        All six formats retain original verdicts, real observation dates and
+        separate release/assessment provenance. XCCDF 1.2 uses one independent
+        TestResult per release; multiple releases download as a ZIP. OSCAL 1.1.3
+        requires an actual assessment plan defining the selected STIG-native
+        objectives, not an invented plan or universal NIST crosswalk.
       tags: [Export]
       requestBody:
         required: true
@@ -336,7 +1012,17 @@ paths:
               required: [machineId]
               properties:
                 machineId: { type: string }
-                format:    { type: string, enum: [ckl, json, csv], default: ckl }
+                format:    { type: string, enum: [ckl, cklb, json, csv, xccdf, oscal], default: ckl }
+                stigVersionIds:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { type: string }
+                  description: Exact installed releases; omit for current required OS and reviewed product releases
+                assessmentPlanHref:
+                  type: string
+                  maxLength: 2000
+                  description: Required for OSCAL; actual assessment plan HTTPS URI or URN without credentials. Not fetched.
       responses:
         '200':
           description: Checklist file
@@ -347,8 +1033,106 @@ paths:
               schema: { type: object }
             text/csv:
               schema: { type: string }
+            application/zip:
+              schema: { type: string, format: binary }
         '400': { description: Validation error }
         '404': { description: Machine not found }
+
+  /export/assessments/import-preview:
+    post:
+      summary: Preview one external assessment for an explicit Azure or Arc machine and exact release
+      description: |
+        Requires machine-scoped findings:write. No writes or asset auto-linking.
+        One CKL/CKLB benchmark or XCCDF 1.2 TestResult; 10 MiB original UTF-8
+        source, 21 MiB JSON transport. CKL/CKLB need an asserted observation
+        time unless original observation annotations exist. Undated rows are
+        not applied. Preview includes reported target hints, source hash, every
+        rule outcome, omitted rules and the count of applicable changes.
+      tags: [Export]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExternalAssessmentInput' }
+      responses:
+        '200':
+          description: Read-only exact-release import plan
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExternalAssessmentPreview' }
+        '400': { description: Invalid assessment, mismatched rule/release/hash, invalid observation time, or machine not Azure/Arc linked }
+        '403': { description: Missing write permission in the target machine boundary }
+        '404': { description: Machine or installed exact release not found }
+        '409': { description: Remote assessment busy or release changed }
+        '413': { description: Original source or JSON transport exceeds its byte limit }
+
+  /export/assessments/import:
+    post:
+      summary: Confirm the unchanged external assessment preview
+      description: |
+        Requires machine-scoped findings:write, identical preview input,
+        previewHash, and literal confirmed true. Rechecks under scanner,
+        hierarchy and checklist locks. Human/inherited decisions, newer/equal
+        observations and stronger sources win; omitted rules are unchanged.
+        CKL/CKLB source is external-checklist (30); XCCDF source is scap (90).
+        Neither is publisher verified or an authoritative human decision.
+        Findings, append-only raw source receipt, score and audit commit
+        atomically. Successful/excluded automated evidence still expires at
+        90 days. No benchmark is installed or activated.
+      tags: [Export]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExternalAssessmentConfirmation' }
+      responses:
+        '200':
+          description: Import plan plus applied count and persistent receipt UUID
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/ExternalAssessmentPreview' }
+                  - type: object
+                    required: [receiptId, applied]
+                    properties:
+                      receiptId: { type: string, format: uuid }
+                      applied: { type: integer, minimum: 1 }
+        '400': { description: Invalid source or no dated observations can replace current evidence }
+        '403': { description: Missing write permission in the target machine boundary }
+        '404': { description: Machine or installed exact release not found }
+        '409': { description: Stale preview, remote assessment busy, changed release, or ambiguous persisted findings }
+        '413': { description: Original source or JSON transport exceeds its byte limit }
+
+  /export/assessments/{machineId}/imports/{receiptId}:
+    get:
+      summary: Retrieve the retained original assessment and import receipt
+      description: Requires dashboard:read in the explicit machine boundary. No receipt update/delete API exists.
+      tags: [Export]
+      parameters:
+        - { name: machineId, in: path, required: true, schema: { type: string } }
+        - { name: receiptId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Original source text/hash, exact target/release, reviewer/rationale, outcomes, provenance and creation time
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, machineId, stigVersionId, sourceText, sourceHash, importedBy, rationale, outcomes, provenance]
+                properties:
+                  id: { type: string, format: uuid }
+                  machineId: { type: string }
+                  stigVersionId: { type: string }
+                  sourceText: { type: string }
+                  sourceHash: { type: string }
+                  importedBy: { type: string }
+                  rationale: { type: string }
+                  outcomes: { type: array, items: { type: object } }
+                  provenance: { type: object }
+                  createdAt: { type: string, format: date-time }
+        '403': { description: Machine boundary not authorized }
+        '404': { description: Receipt not found within this machine boundary }
 
   /controls:
     get:
@@ -653,6 +1437,17 @@ paths:
         '403': { description: Missing updates:report }
 
 components:
+  parameters:
+    ChecklistId: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    ChecklistOffset: { name: offset, in: query, schema: { type: integer, minimum: 0, maximum: 1000000, default: 0 } }
+    ChecklistLimit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
+    ChecklistSearch: { name: search, in: query, schema: { type: string, maxLength: 200, default: '' } }
+    ChecklistMachine: { name: machineId, in: query, schema: { type: string, format: uuid }, description: Linked authorized inventory machine }
+    ChecklistPool: { name: poolId, in: query, schema: { type: string, format: uuid }, description: Linked inventory pool membership including active ancestors and tag rules }
+    ChecklistOs: { name: os, in: query, schema: { type: string, enum: [windows, linux] }, description: Linked inventory operating system }
+    ChecklistApplication: { name: application, in: query, schema: { type: string, maxLength: 200, default: '' }, description: Declared checklist title or technology area; not installed-product discovery }
+    ChecklistLinkState: { name: linkState, in: query, schema: { type: string, enum: [all, linked, unlinked], default: all } }
+    ChecklistLifecycle: { name: lifecycle, in: query, schema: { type: string, enum: [active, archived, all], default: active } }
   securitySchemes:
     bearerAuth:
       type: http
@@ -661,6 +1456,128 @@ components:
       description: Azure AD JWT token obtained via MSAL
 
   schemas:
+    ExternalAssessmentInput:
+      type: object
+      additionalProperties: false
+      required: [machineId, stigVersionId, format, content, rationale]
+      properties:
+        machineId: { type: string, minLength: 1, maxLength: 200 }
+        stigVersionId: { type: string, minLength: 1, maxLength: 200 }
+        format: { type: string, enum: [ckl, cklb, xccdf] }
+        content: { type: string, minLength: 1, description: Original complete UTF-8 document, at most 10 MiB; no NUL or invalid Unicode }
+        observedAt: { type: string, format: date-time, description: Optional uploader assertion with explicit timezone; never use upload time as scan time }
+        rationale: { type: string, minLength: 1, maxLength: 10000 }
+    ExternalAssessmentConfirmation:
+      type: object
+      additionalProperties: false
+      required: [machineId, stigVersionId, format, content, rationale, previewHash, confirmed]
+      properties:
+        machineId: { type: string, minLength: 1, maxLength: 200 }
+        stigVersionId: { type: string, minLength: 1, maxLength: 200 }
+        format: { type: string, enum: [ckl, cklb, xccdf] }
+        content: { type: string, minLength: 1, description: Identical original complete UTF-8 source used for preview, at most 10 MiB }
+        observedAt: { type: string, format: date-time }
+        rationale: { type: string, minLength: 1, maxLength: 10000 }
+        previewHash: { type: string, pattern: '^[a-f0-9]{64}$' }
+        confirmed: { type: boolean, enum: [true] }
+    ExternalAssessmentPreview:
+      type: object
+      required: [previewHash, machine, stigVersionId, benchmarkId, version, sourceHash, outcomes, omittedRules, changes, publisherVerified]
+      properties:
+        previewHash: { type: string, pattern: '^[a-f0-9]{64}$' }
+        machine:
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            resourceId: { type: string }
+        stigVersionId: { type: string }
+        benchmarkId: { type: string }
+        version: { type: string }
+        sourceHash: { type: string }
+        sourceType: { type: string, enum: [scap, external-checklist] }
+        publisherVerified: { type: boolean, enum: [false] }
+        reportedTarget: { type: object }
+        releasePublisherProvenance: { type: object, nullable: true }
+        precedence: { type: string }
+        outcomes: { type: array, items: { type: object } }
+        omittedRules: { type: array, items: { type: string } }
+        changes: { type: integer, minimum: 0 }
+    LinuxScapReview:
+      type: object
+      required: [xml, kind, sourceUrl, dataStreamId, benchmarkId, profileId, releaseSourceHash, reviewNotes]
+      properties:
+        xml: { type: string, maxLength: 16777216, description: 'Reviewed self-contained SCAP source data stream XML, up to 16 MiB UTF-8. Bundled OVAL provides automated coverage; OCIL manual rules remain uncovered. No scripts, DTDs/entities/includes or remote dependencies.' }
+        kind: { type: string, enum: [official-disa, alternative] }
+        sourceUrl: { type: string, format: uri, maxLength: 2048, description: Original HTTPS provenance URL without credentials/query/fragment. Never fetched by the application. Official content requires a DISA source host. }
+        dataStreamId: { type: string, maxLength: 512 }
+        benchmarkId: { type: string, maxLength: 512, description: Exact executable XCCDF Benchmark XML ID, not the database UUID }
+        profileId: { type: string, maxLength: 512 }
+        releaseSourceHash: { type: string, pattern: '^[a-f0-9]{64}$', description: Exact imported STIG release source SHA-256 }
+        reviewNotes: { type: string, minLength: 20, maxLength: 4000, description: Source and exact-release rule semantics verification rationale }
+        mappings:
+          type: array
+          maxItems: 10000
+          description: Explicit alternatives mapping is mandatory. Official content may use an empty array for exact full-rule-revision and STIG-ID matching. No rule is matched by a reused SV/V number alone.
+          items:
+            type: object
+            required: [sourceRuleId, controlId, ruleId, stigId, vulnId]
+            properties:
+              sourceRuleId: { type: string, description: Exact source executable Rule XML ID }
+              controlId: { type: string, description: Immutable imported version-scoped Control ID }
+              ruleId: { type: string, description: Full imported Rule_ID including revision }
+              stigId: { type: string, description: Exact imported Rule_Ver / STIG ID }
+              vulnId: { type: string }
+    ChecklistHash:
+      type: string
+      pattern: '^[a-f0-9]{64}$'
+    ChecklistUploadFiles:
+      type: array
+      minItems: 1
+      maxItems: 100
+      items:
+        type: object
+        required: [filename, content]
+        properties:
+          filename: { type: string, minLength: 1, maxLength: 200, description: Plain .cklb filename without path separators or control characters }
+          content: { type: string, description: Native CKLB JSON encoded as a string; maximum 10 MiB UTF-8 per file and 100 MiB per request }
+    ChecklistTextChange:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [mode]
+          properties:
+            mode: { type: string, enum: [keep] }
+        - type: object
+          additionalProperties: false
+          required: [mode, value]
+          properties:
+            mode: { type: string, enum: [replace] }
+            value: { type: string, maxLength: 100000, description: Empty explicitly clears; NUL and unpaired Unicode surrogates are rejected }
+    ChecklistAssessment:
+      type: object
+      additionalProperties: false
+      required: [ruleIds, status, comments, findingDetails, rationale]
+      properties:
+        ruleIds: { type: array, minItems: 1, maxItems: 1000, items: { type: string, format: uuid }, description: Explicit rule-instance UUIDs, not V-IDs or entire groups }
+        status: { type: string, enum: [open, not_a_finding, not_applicable, not_reviewed] }
+        comments: { $ref: '#/components/schemas/ChecklistTextChange' }
+        findingDetails: { $ref: '#/components/schemas/ChecklistTextChange' }
+        rationale: { type: string, minLength: 1, maxLength: 10000 }
+    ChecklistAssessmentCommit:
+      type: object
+      additionalProperties: false
+      required: [ruleIds, status, comments, findingDetails, rationale, previewHash, requestId, confirmed, overwriteReviewed]
+      properties:
+        ruleIds: { type: array, minItems: 1, maxItems: 1000, items: { type: string, format: uuid } }
+        status: { type: string, enum: [open, not_a_finding, not_applicable, not_reviewed] }
+        comments: { $ref: '#/components/schemas/ChecklistTextChange' }
+        findingDetails: { $ref: '#/components/schemas/ChecklistTextChange' }
+        rationale: { type: string, minLength: 1, maxLength: 10000 }
+        previewHash: { $ref: '#/components/schemas/ChecklistHash' }
+        requestId: { type: string, format: uuid }
+        confirmed: { type: boolean, enum: [true] }
+        overwriteReviewed: { type: boolean }
     Machine:
       type: object
       properties:
@@ -675,6 +1592,46 @@ components:
         complianceScore: { type: number }
         lastScanDate:  { type: string, format: date-time }
         status:        { type: string, enum: [online, offline, unknown] }
+        complianceSummary:
+          allOf:
+            - { $ref: '#/components/schemas/ComplianceCounts' }
+            - type: object
+              properties:
+                score: { type: number }
+                basis: { type: string, enum: [benchmark, findings] }
+
+    ComplianceCounts:
+      type: object
+      properties:
+        open: { type: integer }
+        notAFinding: { type: integer }
+        notApplicable: { type: integer }
+        notReviewed: { type: integer }
+        notEvaluated: { type: integer }
+        outOfScope: { type: integer }
+        expectedRules: { type: integer, nullable: true }
+        scoredRules: { type: integer }
+        staleEvidence: { type: integer, description: Expired or unknown-age automated results; a subset of the verdict counts }
+        undatedEvidence: { type: integer, description: Subset of staleEvidence with missing, invalid or future observation time }
+        evidenceMaxAgeDays: { type: integer, enum: [90] }
+        asOf: { type: string, format: date-time }
+        bySource: { type: object, additionalProperties: { type: integer } }
+        evidence:
+          type: object
+          properties:
+            inGuestScan: { type: integer }
+            manual: { type: integer }
+            azureControlPlane: { type: integer }
+            other: { type: integer }
+
+    EvidenceFreshness:
+      type: object
+      required: [state, observedAt, ageDays, expiresAt]
+      properties:
+        state: { type: string, enum: [current, stale, unknown, manual] }
+        observedAt: { type: string, format: date-time, nullable: true }
+        ageDays: { type: integer, nullable: true }
+        expiresAt: { type: string, format: date-time, nullable: true }
 
     Finding:
       type: object
@@ -687,6 +1644,9 @@ components:
         comments:       { type: string }
         findingDetails: { type: string }
         sourceType:     { type: string }
+        reviewedAt:     { type: string, format: date-time, nullable: true }
+        effectiveStatus: { type: string, enum: [open, not_a_finding, not_applicable, not_reviewed], description: Current compliance verdict; status retains the original stored verdict }
+        freshness: { $ref: '#/components/schemas/EvidenceFreshness' }
 
     Control:
       type: object

@@ -38,6 +38,8 @@ interface StigBenchmark {
   updateAvailable: boolean;
   lastContentUpdate: string | null;
   active: boolean;
+  automaticAssessmentSupported?: boolean;
+  assessmentUnsupportedReason?: string | null;
   versions?: StigVersionSummary[];
 }
 
@@ -363,6 +365,18 @@ export default function StigLibraryPage() {
             </TooltipHost>
           )}
         </Stack>
+      ),
+    },
+    {
+      key: 'scanner',
+      name: 'Automated assessment',
+      minWidth: 150,
+      onRender: (item: StigBenchmark) => (
+        <TooltipHost content={item.automaticAssessmentSupported
+          ? 'Compatible scanner configuration available for the imported release'
+          : `${item.assessmentUnsupportedReason ?? 'No compatible scanner configuration'}. Linux operators can review/register executable SCAP content in Detail.`}>
+          <Text>{item.automaticAssessmentSupported ? 'Available' : 'Not configured / unsupported'}</Text>
+        </TooltipHost>
       ),
     },
     {

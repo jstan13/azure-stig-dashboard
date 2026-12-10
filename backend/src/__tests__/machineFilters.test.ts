@@ -27,4 +27,10 @@ describe('inventory drilldown filters', () => {
     expect(matchesMachineFilters(machine, summary, findings, { attention: 'offline' })).toBe(false);
     expect(matchesMachineFilters({ status: 'unknown' }, summary, findings, { attention: 'offline' })).toBe(true);
   });
+  it('supports stale evidence drilldowns independently of missing results', () => {
+    expect(matchesMachineFilters(machine, { ...summary, staleEvidence: 1, notEvaluated: 0 },
+      findings, { findingStatus: 'stale' })).toBe(true);
+    expect(matchesMachineFilters(machine, { ...summary, staleEvidence: 0 },
+      findings, { findingStatus: 'stale' })).toBe(false);
+  });
 });

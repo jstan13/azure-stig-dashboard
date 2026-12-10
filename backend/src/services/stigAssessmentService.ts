@@ -7,8 +7,12 @@ import { runOpenScapScan } from '../scanning/openScapRunner';
 import { logger } from '../utils/logger';
 import { recomputeMachineCompliance } from './machineCompliance';
 import { ApplicableStig, isOperatingSystemBenchmark, resolveApplicableStigs } from './stigApplicability';
-import { isPowerStigVersionSupported } from '../scanning/powerStigSupport';
+import { isPowerStigVersionSupported, isPowerStigProductVersionSupported } from '../scanning/powerStigSupport';
 import { reapplyAllForMachine } from './manualAnswers';
+import { approvedScapContent } from '../scanning/scapContent';
+import { StigVersionEntity } from '../models/StigVersion';
+import { machineProducts, productAssessmentProblem, verifyPowerStigProductAssessment } from './productCoverage';
+import { PublisherProvenanceError } from '../stigs/publisherProvenance';
 
 export {
   benchmarkAppliesToMachine,
@@ -29,11 +33,23 @@ function descriptor(value: string | undefined): string {
 }
 
 export function getBenchmarkAssessmentSupport(
-  benchmark: Pick<ApplicableStig['benchmark'], 'benchmarkId' | 'title' | 'category'>,
+  benchmark: Pick<ApplicableStig['benchmark'], 'benchmarkId' | 'title' | 'category'> & Partial<Pick<ApplicableStig['benchmark'], 'platform'>>,
   version?: string | null,
+  hasApprovedScapContent = false,
+  hasReviewedProduct = false,
 ): { supported: true; reason: null } | { supported: false; reason: string } {
   if (!isOperatingSystemBenchmark(benchmark)) {
-    return { supported: false, reason: 'Automatic applicability and assessment are currently limited to OS benchmarks' };
+    if (!version) return { supported: false, reason: 'No imported release is available for assessment' };
+    if (/\bwindows\b/i.test(benchmark.platform ?? '') && hasReviewedProduct
+      && isPowerStigProductVersionSupported(benchmark.benchmarkId, version)) {
+      return { supported: true, reason: null };
+    }
+    if (!/\blinux\b/i.test(benchmark.platform ?? '')) {
+      return { supported: false, reason: 'No verified automatic evaluator for this non-OS platform; discovery is not guest compliance' };
+    }
+    if (!hasReviewedProduct) return { supported: false, reason: 'Non-OS Linux assessment requires reviewed exact-release product inventory applicability and host scope' };
+    return hasApprovedScapContent ? { supported: true, reason: null }
+      : { supported: false, reason: 'Non-OS Linux assessment requires approved executable SCAP content for the exact release and reviewed inventory binding' };
   }
   if (!version) return { supported: false, reason: 'No imported release is available for assessment' };
   if (descriptor(`${benchmark.benchmarkId} ${benchmark.title}`).includes('windows')) {
@@ -41,10 +57,51 @@ export function getBenchmarkAssessmentSupport(
       ? { supported: true, reason: null }
       : { supported: false, reason: `PowerSTIG does not yet support ${benchmark.benchmarkId} ${version}; current rules remain unevaluated` };
   }
+  if (hasApprovedScapContent) return { supported: true, reason: null };
   return {
     supported: false,
     reason: 'Linux reassessment requires a verified executable SCAP data stream/profile; imported manual STIG packages cannot supply it',
   };
+}
+
+export async function getReleaseAssessmentSupport(
+  ds: DataSource,
+  benchmark: ApplicableStig['benchmark'],
+  version: StigVersionEntity,
+  machine?: MachineEntity,
+) {
+  try {
+    if (!isOperatingSystemBenchmark(benchmark)) {
+      if (!machine) {
+        return getBenchmarkAssessmentSupport(benchmark, version.version);
+      }
+      const products = await machineProducts(ds, machine.id);
+      const product = products.find((p) => p.binding?.stigVersionId === version.id);
+      if (!product) return { supported: false as const, reason: 'No reviewed product inventory binding for this exact release' };
+      if (machine.osType.toLowerCase() === 'windows') {
+        const problem = await verifyPowerStigProductAssessment(ds, benchmark, version, machine, product, products);
+        return problem ? { supported: false as const, reason: problem } : { supported: true as const, reason: null };
+      }
+      if (product.resourceId.toLowerCase() !== machine.resourceId?.toLowerCase()
+        || product.binding!.benchmarkId !== benchmark.id) {
+        return { supported: false as const, reason: 'Reviewed product inventory does not match the exact Azure/Arc assessment target and benchmark' };
+      }
+      const problem = productAssessmentProblem(product, products);
+      if (problem) return { supported: false as const, reason: problem };
+      const content = await approvedScapContent(ds, version.id);
+      const exactContent = !!content && product.binding!.scapConfigurationHash === content.configurationHash;
+      return getBenchmarkAssessmentSupport(benchmark, version.version, exactContent, true);
+    }
+    const support = getBenchmarkAssessmentSupport(benchmark, version.version);
+    if (support.supported || descriptor(`${benchmark.benchmarkId} ${benchmark.title}`).includes('windows')
+      || !isOperatingSystemBenchmark(benchmark)) return support;
+    return getBenchmarkAssessmentSupport(benchmark, version.version, !!await approvedScapContent(ds, version.id));
+  } catch (error) {
+    if (error instanceof PublisherProvenanceError) {
+      return { supported: false as const, reason: `Publisher verification blocks automatic assessment: ${error.message}` };
+    }
+    throw error;
+  }
 }
 
 async function assessMachineStig(
@@ -67,7 +124,7 @@ async function assessMachineStig(
   }));
 
   try {
-    const support = getBenchmarkAssessmentSupport(benchmark, version.version);
+    const support = await getReleaseAssessmentSupport(dataSource, benchmark, version, machine);
     if (!support.supported) throw new Error(support.reason);
     const machineOs = descriptor(`${machine.osType} ${machine.osVersion ?? ''}`);
     if (machineOs.includes('windows')) {
@@ -80,6 +137,8 @@ async function assessMachineStig(
         stigVersion: version.version,
         osType: machine.osType,
         isArcConnected: machine.isArcConnected,
+        resourceId: machine.resourceId,
+        location: machine.location,
       });
       if (result.status !== 'succeeded' || !result.rawOutput) {
         throw new Error(result.error || `PowerSTIG assessment ${result.status}`);
@@ -95,13 +154,9 @@ async function assessMachineStig(
       scan.openFindings = parsed.failCount;
       scan.compliantControls = parsed.passCount;
     } else {
-      if (!benchmark.sourceUrl) throw new Error('Linux STIG has no benchmark content URL');
-      await runOpenScapScan(machine, scan, {
-        benchmarkXccdfUrl: benchmark.sourceUrl,
-        profileName: 'xccdf_mil.disa.stig_profile_CAT_I_II_III',
-        stigVersionId: version.id,
-        dataStream: benchmark.benchmarkId,
-      }, dataSource);
+      const content = await approvedScapContent(dataSource, version.id);
+      if (!content) throw new Error('No approved executable SCAP content/profile for this exact STIG release');
+      await runOpenScapScan(machine, scan, content, dataSource);
     }
     await reapplyAllForMachine(dataSource, machine);
     scan.status = 'completed';

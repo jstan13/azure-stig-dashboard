@@ -52,6 +52,15 @@ param cloudEnvironment string = 'AzureCloud'
 @description('Enforce strict finding traceability on exports')
 param strictTraceability bool = true
 
+@description('JSON public-key trust anchors authenticated from the actual STIG publishers. Empty blocks all new content activation; never substitute project/team signing keys.')
+param stigPublisherTrustJson string = ''
+
+@description('HTTPS compact-JWS manifest from a configured publisher origin. No unverified feed or key is assumed.')
+param stigPublisherManifestUrl string = ''
+
+@description('Optional comma-separated existing Log Analytics workspace UUIDs for read-only ConfigurationData software inventory. Grant workspace-level Log Analytics Reader separately through IaC.')
+param productInventoryWorkspaceIds string = ''
+
 @description('When true, disable public telemetry/query and require explicit ingress CIDR allow-list for App Services')
 param lockdownNetworking bool = false
 
@@ -170,6 +179,7 @@ var aiName       = '${baseName}-ai'
 var lawName      = '${baseName}-law'
 var funcName     = '${baseName}-func'
 var funcStorageName = take(replace('${baseName}funcsa', '-', ''), 24)
+var scanStorageName = '${take(replace(baseName, '-', ''), 6)}${uniqueString(resourceGroup().id, baseName)}audit'
 var keyVaultName = take(replace('${baseName}-stig-kv', '-', ''), 24)
 // Built-in role: Key Vault Secrets User
 var kvSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
@@ -349,6 +359,9 @@ var backendAppSettings = concat([
   { name: 'MOCK_MODE',                      value: mockMode ? 'true' : 'false'                    }
   { name: 'ALLOW_MOCK_IN_PRODUCTION',       value: mockMode ? 'true' : 'false'                    }
   { name: 'STRICT_TRACEABILITY',            value: strictTraceability ? 'true' : 'false'           }
+  { name: 'STIG_PUBLISHER_TRUST_JSON',       value: stigPublisherTrustJson                           }
+  { name: 'STIG_PUBLISHER_MANIFEST_URL',     value: stigPublisherManifestUrl                         }
+  { name: 'PRODUCT_INVENTORY_WORKSPACE_IDS', value: productInventoryWorkspaceIds                    }
   // Seed values only: once the policy row exists, the Updates page owns it.
   { name: 'AUTO_UPDATE_MODE',               value: autoUpdateMode                                  }
   { name: 'AUTO_UPDATE_REQUIRE_APPROVAL',   value: autoUpdateRequireApproval ? 'true' : 'false'    }
@@ -378,7 +391,9 @@ var backendAppSettings = concat([
   { name: 'AZURE_SUBSCRIPTION_IDS',          value: subscription().subscriptionId                   }
   { name: 'APPINSIGHTS_INSTRUMENTATIONKEY', value: appInsights.properties.InstrumentationKey      }
   { name: 'FRONTEND_URL',                   value: 'https://${frontendName}.${appHostSuffix}'     }
-], dbAppSettings, empty(backendImage) ? [
+], dbAppSettings, mockMode ? [] : [
+  { name: 'AZURE_STORAGE_ACCOUNT_NAME', value: scanStorage!.name }
+], empty(backendImage) ? [
   { name: 'WEBSITE_NODE_DEFAULT_VERSION',   value: '~22'                                          }
   { name: 'SCM_DO_BUILD_DURING_DEPLOYMENT', value: 'false'                                        }
   { name: 'ENABLE_ORYX_BUILD',               value: 'false'                                        }
@@ -442,7 +457,42 @@ resource kvRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' =
   }
 }
 
-// Grant the backend's managed identity least-privilege RunCommand rights in the
+resource scanStorage 'Microsoft.Storage/storageAccounts@2023-01-01' = if (!mockMode) {
+  name: scanStorageName
+  location: location
+  sku: { name: 'Standard_LRS' }
+  kind: 'StorageV2'
+  properties: {
+    accessTier: 'Hot'
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource scanBlobService 'Microsoft.Storage/storageAccounts/blobServices@2023-01-01' = if (!mockMode) {
+  parent: scanStorage
+  name: 'default'
+}
+
+resource scanResultsContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-01-01' = if (!mockMode) {
+  parent: scanBlobService
+  name: 'stig-scan-results'
+  properties: { publicAccess: 'None' }
+}
+
+resource scanStorageAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!mockMode) {
+  name: guid(scanStorage!.id, backendApp.id, 'scan-results-blob-contributor')
+  scope: scanStorage
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
+    principalId: backendApp.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Grant the backend's managed identity least-privilege execution rights in the
 // remediation target resource group. Deployed as a module scoped to that RG so
 // the custom role and assignment are created at the correct scope.
 module remediationAccess 'modules/remediationAccess.bicep' = if (!empty(remediationTargetResourceGroupName)) {

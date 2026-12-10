@@ -1,8 +1,10 @@
 import express from 'express';
 import request from 'supertest';
+import { DataSource, EntityManager } from 'typeorm';
+import axios from 'axios';
 
 jest.mock('../database/dataSource', () => ({
-  AppDataSource: { getRepository: jest.fn() },
+  AppDataSource: { getRepository: jest.fn(), transaction: jest.fn() },
 }));
 
 import { AppDataSource } from '../database/dataSource';
@@ -11,21 +13,129 @@ import { StigVersionEntity } from '../models/StigVersion';
 import { ControlEntity } from '../models/Control';
 import { errorHandler } from '../middleware/errorHandler';
 import stigsRouter from '../routes/stigs';
+import { ScapContentEntity } from '../models/ScapContent';
+import { AuditLogEntity } from '../models/AuditLog';
+import { contentInput, contentPack, controls, version as scapVersion } from './fixtures/scap';
+import { publisherFixture } from './fixtures/publisher';
+
+jest.mock('axios');
+jest.mock('../stigs/publisherProvenance', () => ({
+  ...jest.requireActual('../stigs/publisherProvenance'), persistPublisherManifest: jest.fn().mockResolvedValue(undefined),
+}));
 
 /**
  * Production mounts `authenticate` on /api before the routers, so these bare
  * apps must supply a principal or the routes' permission guards reject them.
  */
-function buildApp() {
+function buildApp(appRoles = ['admin']) {
   const app = express();
   app.use((req, _res, next) => {
-    (req as any).principal = { objectId: 'test-oid', appRoles: ['admin'], groups: [] };
+    req.principal = {
+      subject: 'test-oid', objectId: 'test-oid', appRoles, groups: [],
+      upn: 'test-oid', name: 'Synthetic Reviewer', groupsOverage: false, rawPayload: {},
+    };
     next();
   });
   app.use('/api/stigs', stigsRouter);
   app.use(errorHandler);
   return app;
 }
+
+describe('Linux content approval lifecycle API', () => {
+    const versionId = 'cfe28eb3-3fb9-4583-9bc5-5a9a0f8acbed';
+    const contentId = 'ea47736d-2f19-467c-8e8d-81dfabf6fb78';
+    const base = `/api/stigs/RHEL_9_STIG/scap-content/${versionId}`;
+    function fixture() {
+      process.env.MOCK_MODE = 'false';
+      const ds = new DataSource({ type: 'postgres' });
+      const db = ds.manager;
+      const version = Object.assign(new StigVersionEntity(), scapVersion, {
+        id: versionId, benchmark: Object.assign(new StigBenchmarkEntity(), {
+          benchmarkId: 'RHEL_9_STIG', title: 'Red Hat Enterprise Linux 9 STIG', platform: 'Linux', category: 'Operating System',
+        }),
+      });
+      jest.spyOn(db, 'query').mockResolvedValue([]);
+      jest.spyOn(db.getRepository(StigVersionEntity), 'findOne').mockResolvedValue(version);
+      jest.spyOn(db.getRepository(ControlEntity), 'find').mockResolvedValue(
+        controls.map((c) => Object.assign(new ControlEntity(), c, { stigVersionId: versionId })),
+      );
+      const packs = db.getRepository(ScapContentEntity);
+      jest.spyOn(packs, 'create').mockImplementation((value) => Object.assign(new ScapContentEntity(), value));
+      jest.spyOn(packs, 'save').mockImplementation(async (value) => Object.assign(new ScapContentEntity(), { id: contentId }, value));
+      jest.spyOn(packs, 'findOne').mockResolvedValue(contentPack({ id: contentId, stigVersionId: versionId }));
+      const pack = contentPack();
+      const proof = publisherFixture({
+        sourceUrl: pack.sourceUrl, sha256: pack.sha256, benchmarkId: 'RHEL_9_STIG', version: 'V1R2', kind: 'scap-content',
+      });
+      process.env.STIG_PUBLISHER_MANIFEST_URL = 'https://dl.dod.cyber.mil/synthetic-test-manifest.jws';
+      jest.mocked(axios.get).mockResolvedValue({ data: proof.envelope });
+      const audit = db.getRepository(AuditLogEntity);
+      jest.spyOn(audit, 'create').mockImplementation((value) => Object.assign(new AuditLogEntity(), value));
+      jest.spyOn(audit, 'save').mockImplementation(async (value) => Object.assign(new AuditLogEntity(), value));
+      jest.mocked(AppDataSource.transaction).mockImplementation(
+        async (action: string | ((manager: EntityManager) => Promise<unknown>), callback?: (manager: EntityManager) => Promise<unknown>) => {
+          if (typeof action === 'function') return action(db);
+          if (!callback) throw new Error('Transaction callback missing');
+          return callback(db);
+        },
+      );
+      return { db, packs, audit };
+    }
+    it('previews without writes and requires explicit unchanged-hash approval; audits approval atomically', async () => {
+      const { db, packs, audit } = fixture();
+      const app = buildApp();
+      const input = contentInput();
+      const preview = await request(app).post(`${base}/preview`).send(input);
+      expect(preview.status).toBe(200);
+      expect(preview.body).toMatchObject({ coveredRules: 1, totalRules: 2 });
+      expect(packs.save).not.toHaveBeenCalled();
+      const missingConsent = await request(app).post(`${base}/approve`).send({ ...input, previewHash: preview.body.configurationHash });
+      expect(missingConsent.status).toBe(409);
+      const altered = await request(app).post(`${base}/approve`).send({
+        ...input, reviewNotes: 'Changed review after the original preview.', previewHash: preview.body.configurationHash, approvalConfirmed: true,
+      });
+      expect(altered.status).toBe(409);
+      expect(packs.save).not.toHaveBeenCalled();
+      const approved = await request(app).post(`${base}/approve`).send({
+        ...input, previewHash: preview.body.configurationHash, approvalConfirmed: true,
+      });
+      expect(approved.status).toBe(201);
+      expect(approved.body.xml).toBeUndefined();
+      expect(approved.body).toMatchObject({ status: 'approved', approvedBy: 'test-oid', sha256: preview.body.sha256 });
+      expect(audit.save).toHaveBeenCalledWith(expect.objectContaining({
+        action: 'scap.content_approved', actor: 'test-oid', after: expect.not.objectContaining({ xml: expect.anything() }),
+      }));
+      expect(db.query).toHaveBeenCalledWith(expect.stringContaining('"status" = \'pending\''), [versionId]);
+    });
+    it('rejects invalid mapping input and cross-benchmark registration without writes', async () => {
+      const { packs } = fixture();
+      const invalid = await request(buildApp()).post(`${base}/preview`).send({
+        ...contentInput({ kind: 'alternative', mappings: [{ ...contentPack().mappings[0], controlId: 'other-release' }] }),
+      });
+      expect(invalid.status).toBe(400);
+      expect(packs.save).not.toHaveBeenCalled();
+      const wrongBenchmark = await request(buildApp()).post(base.replace('RHEL_9_STIG', 'Ubuntu_22_STIG') + '/preview').send(contentInput());
+      expect(wrongBenchmark.status).toBe(404);
+    });
+    it('requires a reason and records revocation without deleting content/history', async () => {
+      const { packs, audit } = fixture();
+      expect((await request(buildApp()).post(`${base}/${contentId}/revoke`).send({ reason: 'short' })).status).toBe(400);
+      const response = await request(buildApp()).post(`${base}/${contentId}/revoke`).send({ reason: 'Release mapping review withdrawn' });
+      expect(response.status).toBe(200);
+      expect(packs.save).toHaveBeenCalledWith(expect.objectContaining({ status: 'revoked', revokedAt: expect.any(Date) }));
+      expect(audit.save).toHaveBeenCalledWith(expect.objectContaining({ action: 'scap.content_revoked' }));
+    });
+    it('never pretends content can be approved in mock mode', async () => {
+      fixture(); process.env.MOCK_MODE = 'true';
+      expect((await request(buildApp()).post(`${base}/preview`).send(contentInput())).status).toBe(409);
+    });
+    it('requires import permission before parsing reviewer uploads or revoking approval', async () => {
+      const { packs } = fixture();
+      expect((await request(buildApp(['auditor'])).post(`${base}/preview`).send(contentInput())).status).toBe(403);
+      expect((await request(buildApp(['auditor'])).post(`${base}/${contentId}/revoke`).send({ reason: 'Unprivileged revoke attempt' })).status).toBe(403);
+      expect(packs.save).not.toHaveBeenCalled();
+    });
+});
 
 describe('STIG detail routes', () => {
   const getRepository = AppDataSource.getRepository as jest.Mock;

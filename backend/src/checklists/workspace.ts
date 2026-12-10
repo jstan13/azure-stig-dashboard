@@ -58,7 +58,7 @@ export function visibleChecklistScope(actor: ChecklistActor, permission: Permiss
     : { sql: '1=0', parameters: {} };
 }
 
-function assertScope(actor: ChecklistActor, collectionId: string | null, permission: Permission): void {
+export function assertScope(actor: ChecklistActor, collectionId: string | null, permission: Permission): void {
   if (!checklistScopeAllowed(actor, collectionId, permission)) {
     throw createError(`No ${permission} access to a requested checklist boundary`, 403, 'FORBIDDEN');
   }
@@ -71,7 +71,7 @@ export function checklistTransaction<T>(ds: DataSource, work: (db: EntityManager
   });
 }
 
-async function audit(db: EntityManager, actor: ChecklistActor, action: string, entityId: string, before: unknown, after: unknown) {
+export async function auditChecklist(db: EntityManager, actor: ChecklistActor, action: string, entityId: string, before: unknown, after: unknown) {
   await new TypeOrmAuditWriter(db).write({
     action, actorUserId: actor.id, actorRole: actor.role, entityType: 'imported_checklist',
     entityId, before, after, result: 'Success', correlationId: actor.correlationId,
@@ -151,7 +151,7 @@ export async function importChecklists(ds: DataSource, actor: ChecklistActor, in
       for (let start = 0; start < rules.length; start += 500) {
         await db.getRepository(ChecklistRuleEntity).insert(rules.slice(start, start + 500));
       }
-      await audit(db, actor, 'checklist.imported', checklist.id, null, {
+      await auditChecklist(db, actor, 'checklist.imported', checklist.id, null, {
         sourceFilename: file.filename, sourceHash: hash, sourceId: parsed.sourceId,
         collectionId: input.collectionId, ruleCount: rules.length,
       });
@@ -183,6 +183,9 @@ async function targetRules(db: Pick<DataSource, 'getRepository'>, actor: Checkli
     ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}),
   });
   for (const doc of docs) assertScope(actor, doc.collectionId, permission);
+  if (docs.some((doc) => doc.archivedAt)) {
+    throw createError('Restore archived checklists before assessing or undoing assessments', 409, 'CHECKLIST_ARCHIVED');
+  }
   if (docs.length !== new Set(rules.map((rule) => rule.checklistId)).size) {
     throw createError('A selected source checklist no longer exists', 404, 'NOT_FOUND');
   }
@@ -261,6 +264,7 @@ export async function applyChecklistAssessment(ds: DataSource, actor: ChecklistA
     }
     for (const id of [...new Set(changes.map((change) => change.checklistId))]) {
       await db.getRepository(ImportedChecklistEntity).increment({ id }, 'revision', 1);
+      await db.getRepository(ImportedChecklistEntity).update(id, { lastActivityAt: assessedAt });
     }
     const changedIds = [...new Set(changes.map((change) => change.checklistId))];
     const exportDocs = await db.getRepository(ImportedChecklistEntity).createQueryBuilder('checklist')
@@ -271,7 +275,7 @@ export async function applyChecklistAssessment(ds: DataSource, actor: ChecklistA
       id: batchId, requestId: input.requestId, previewHash: input.previewHash, inputHash: inputFingerprint(actor, input),
       actor: actor.id, rationale: input.rationale, changes,
     }));
-    await audit(db, actor, 'checklist.assessment.applied', batch.id, changes.map((change) => ({ ruleId: change.ruleId, ...change.before })), {
+    await auditChecklist(db, actor, 'checklist.assessment.applied', batch.id, changes.map((change) => ({ ruleId: change.ruleId, ...change.before })), {
       requestedRuleIds: [...input.ruleIds].sort(), rationale: input.rationale, changes,
     });
     return { batch, applied: changes.length, idempotent: false };
@@ -298,13 +302,15 @@ export async function undoChecklistAssessment(ds: DataSource, actor: ChecklistAc
         assessedAt: provenance.assessedAt ? new Date(provenance.assessedAt) : null,
       });
     }
+    const undoneAt = new Date();
     for (const id of [...new Set(batch.changes.map((change) => change.checklistId))]) {
       await db.getRepository(ImportedChecklistEntity).increment({ id }, 'revision', 1);
+      await db.getRepository(ImportedChecklistEntity).update(id, { lastActivityAt: undoneAt });
     }
-    batch.undoneAt = new Date();
+    batch.undoneAt = undoneAt;
     batch.undoneBy = actor.id;
     await repo.save(batch);
-    await audit(db, actor, 'checklist.assessment.undone', batch.id, batch.changes.map((change) => change.after), batch.changes.map((change) => change.before));
+    await auditChecklist(db, actor, 'checklist.assessment.undone', batch.id, batch.changes.map((change) => change.after), batch.changes.map((change) => change.before));
     return { batch, idempotent: false };
   });
 }
@@ -384,7 +390,7 @@ export async function exportChecklists(ds: DataSource, actor: ChecklistActor, ch
       entries['manifest.json'] = strToU8(JSON.stringify({ exportedAt: new Date().toISOString(), checklists: manifest }, null, 2));
       content = await checklistZip(entries);
     } else content = entries[manifest[0].filename];
-    await audit(db, actor, 'checklist.exported', archive ? randomUUID() : selected[0], null, { archive, manifest });
+    await auditChecklist(db, actor, 'checklist.exported', archive ? randomUUID() : selected[0], null, { archive, manifest });
     return {
       content: Buffer.from(content), filename: archive ? 'individual-checklists.zip' : manifest[0].filename,
       contentType: archive ? 'application/zip' : 'application/json; charset=utf-8', manifest,

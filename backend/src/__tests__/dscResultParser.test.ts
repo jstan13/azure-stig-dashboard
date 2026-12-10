@@ -5,8 +5,12 @@
  * tolerates arbitrary PowerShell preamble/epilogue around the payload.
  */
 
-import { extractJson, RawAuditOutput } from '../scanning/dscResultParser';
+import { extractJson, MAX_POWERSTIG_RESULT_BYTES, parseStigResults, RawAuditOutput } from '../scanning/dscResultParser';
 import { gzipSync } from 'zlib';
+import { DataSource } from 'typeorm';
+import { PowerStigResultEntity } from '../models/PowerStigResult';
+import { FindingEntity } from '../models/Finding';
+import { ControlEntity } from '../models/Control';
 
 const VALID_JSON_OUTPUT = `
 Invoke-DscResource output:
@@ -119,6 +123,22 @@ describe('extractJson', () => {
     expect(result!.Version).toBe('V2R8');
     expect(result!.CheckedAt).toBe('2024-01-15T08:00:00Z');
   });
+
+  test.each([
+    { Results: {} },
+    { CheckedAt: 'not-a-date' },
+    { Results: [{ RuleId: 'V-1', CheckType: 'Registry', Result: 'Unexpected', Reason: '', Properties: {} }] },
+    { Results: [{ RuleId: 'V-1', CheckType: 'Registry', Result: 'Pass', Reason: '', Properties: null }] },
+  ])('rejects structurally invalid audit evidence before ingestion: %j', (overrides) => {
+    const valid = extractJson(VALID_JSON_OUTPUT)!;
+    expect(extractJson(JSON.stringify({ ...valid, ...overrides }))).toBeNull();
+  });
+
+  test('bounds both plain and decompressed legacy output', () => {
+    expect(extractJson(' '.repeat(MAX_POWERSTIG_RESULT_BYTES + 1))).toBeNull();
+    const payload = JSON.stringify({ ...extractJson(VALID_JSON_OUTPUT), padding: 'x'.repeat(MAX_POWERSTIG_RESULT_BYTES) });
+    expect(extractJson(`STIG_GZIP_BASE64:${gzipSync(payload).toString('base64')}`)).toBeNull();
+  });
 });
 
 describe('extractJson — CheckType variety', () => {
@@ -133,5 +153,37 @@ describe('extractJson — CheckType variety', () => {
     const result = extractJson(VALID_JSON_OUTPUT);
     const registryRule = result!.Results.find((r) => r.RuleId === 'V-220700');
     expect(registryRule!.Properties).toEqual({ ValueName: 'AutoShareWks' });
+  });
+});
+
+describe('PowerSTIG observation freshness', () => {
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  test.each(['new', 'powerstig', 'manual'])('uses observation time without replacing human decisions (%s finding)', async (source) => {
+    const ds = new DataSource({ type: 'postgres' });
+    const observations = ds.getRepository(PowerStigResultEntity);
+    const findings = ds.getRepository(FindingEntity);
+    const controls = ds.getRepository(ControlEntity);
+    const audit = extractJson(VALID_JSON_OUTPUT)!;
+    audit.Results = [audit.Results[0]];
+    jest.spyOn(observations, 'findOne').mockResolvedValue(null);
+    jest.spyOn(observations, 'create').mockReturnValue(new PowerStigResultEntity());
+    jest.spyOn(observations, 'save').mockImplementation(async (row) => row as PowerStigResultEntity);
+    jest.spyOn(controls, 'findOne').mockResolvedValue(Object.assign(new ControlEntity(), { id: 'control', severity: 'high' }));
+    jest.spyOn(findings, 'findOne').mockResolvedValue(source === 'new' ? null : Object.assign(new FindingEntity(), {
+      id: 'existing', sourceType: source, status: 'open', reviewedAt: new Date('2023-01-01T00:00:00Z'),
+    }));
+    const save = jest.spyOn(findings, 'save').mockImplementation(async (row) => row as FindingEntity);
+    jest.spyOn(findings, 'create').mockImplementation((input) => Object.assign(new FindingEntity(), input));
+    await parseStigResults({
+      rawOutput: JSON.stringify(audit), machineId: 'host', stigVersionId: 'version', runCommandJobId: 'run',
+    }, ds);
+    if (source === 'manual') {
+      expect(save).not.toHaveBeenCalled();
+    } else {
+      expect(save).toHaveBeenCalledWith(expect.objectContaining({
+        sourceType: 'powerstig', status: 'not_a_finding', reviewedAt: new Date(audit.CheckedAt),
+      }));
+    }
   });
 });

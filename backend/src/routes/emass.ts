@@ -14,14 +14,13 @@
 import { Router, Request, Response } from 'express';
 import { AppDataSource, mockStore } from '../database/dataSource';
 import { PoamEntity } from '../models/Poam';
-import { MachineEntity } from '../models/Machine';
-import { FindingEntity } from '../models/Finding';
-import { ControlEntity } from '../models/Control';
 import * as emass from '../connectors/emassConnector';
-import { generateCklb } from '../exporters/cklbExporter';
+import { generateAssessmentCklb } from '../exporters/cklbExporter';
+import { loadAssessment, loadMockAssessment } from '../exporters/loadAssessment';
+import { enforceMappingChain } from '../exporters';
 import { loadRiskAcceptances, withRiskAcceptance, riskAcceptanceNote, isRiskAccepted } from '../services/poamRiskAcceptance';
 import { safeFilename } from './export';
-import { requirePermission } from '../middleware/authz';
+import { requirePermission, scopeByMachineBody } from '../middleware/authz';
 import { recordAudit } from '../auth';
 import { sendServerError } from '../middleware/errorHandler';
 import {
@@ -164,7 +163,7 @@ router.post('/systems/:id/push-poams', requirePermission('emass:push'), async (r
 
 // ── POST /api/emass/systems/:id/upload-cklb ─────────────────────────────────
 // Body: { machineId: string }
-router.post('/systems/:id/upload-cklb', requirePermission('emass:push'), async (req: Request, res: Response) => {
+router.post('/systems/:id/upload-cklb', requirePermission('emass:push', scopeByMachineBody('machineId')), async (req: Request, res: Response) => {
   try {
     const systemId  = Number(req.params.id);
     const machineId = String(req.body?.machineId || '');
@@ -173,29 +172,20 @@ router.post('/systems/:id/upload-cklb', requirePermission('emass:push'), async (
     if (!isMock() && !UUID_RE.test(machineId)) return res.status(404).json({ error: 'machine not found' });
     if (!await emass.isConfigured() && !emass.isMock()) return res.status(412).json({ error: 'eMASS not configured' });
 
-    let machine: any;
-    let findings: any[] = [];
-    let controls: any[] = [];
-    if (isMock()) {
-      machine  = mockStore.machines.find((m: any) => m.id === machineId);
-      findings = (mockStore.findings || []).filter((f: any) => f.machineId === machineId);
-      controls = mockStore.controls || [];
-    } else {
-      machine  = await AppDataSource.getRepository(MachineEntity).findOne({ where: { id: machineId } });
-      findings = await AppDataSource.getRepository(FindingEntity).find({ where: { machineId } });
-      controls = await AppDataSource.getRepository(ControlEntity).find();
+    const asOf = new Date();
+    const loaded = isMock() ? loadMockAssessment(machineId, undefined, asOf)
+      : await AppDataSource.transaction('REPEATABLE READ', (db) => loadAssessment(db, machineId, undefined, asOf));
+    if (process.env.STRICT_TRACEABILITY === 'true') {
+      const selected = new Set(loaded.data.releases.flatMap((release) => release.findings.map((f) => f.controlId)));
+      enforceMappingChain(loaded.rawFindings.filter((f) => selected.has(f.controlId)));
     }
-    if (!machine) return res.status(404).json({ error: 'machine not found' });
-
-    const accepted = await loadRiskAcceptances(findings.map((f: any) => f.id));
-    findings = findings.map((f: any) => {
-      const ra = accepted.get(f.id);
-      return ra ? { ...f, comments: withRiskAcceptance(f.comments, ra) } : f;
-    });
-
-    const cklb = generateCklb(machine, findings, controls);
+    const accepted = await loadRiskAcceptances(loaded.rawFindings.map((f) => f.id));
+    for (const release of loaded.data.releases) for (const finding of release.findings) {
+      finding.comments = withRiskAcceptance(finding.comments ?? '', accepted.get(finding.provenance.findingId ?? ''));
+    }
+    const cklb = generateAssessmentCklb(loaded.data);
     const buf  = Buffer.from(JSON.stringify(cklb), 'utf-8');
-    const result = await emass.uploadCklb(systemId, buf, `${safeFilename(machine.name)}.cklb`);
+    const result = await emass.uploadCklb(systemId, buf, `${safeFilename(loaded.data.machine.name)}.cklb`);
 
     await recordAudit(req as any, {
       action: 'emass.upload_cklb',
@@ -207,6 +197,7 @@ router.post('/systems/:id/upload-cklb', requirePermission('emass:push'), async (
 
     return res.json({ ok: true, ...result });
   } catch (err: any) {
+    if (err.statusCode >= 400 && err.statusCode < 500) return res.status(err.statusCode).json({ error: err.code, message: err.message });
     return sendServerError(res, '[POST /emass/.../upload-cklb]', err, 502);
   }
 });

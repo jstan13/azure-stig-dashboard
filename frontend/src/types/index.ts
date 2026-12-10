@@ -18,6 +18,7 @@ export interface Machine {
     notEvaluated: number;
     expectedRules: number | null;
     basis: 'benchmark' | 'findings';
+    staleEvidence: number;
   };
 }
 
@@ -43,6 +44,13 @@ export interface Finding {
   comments?: string;
   findingDetails?: string;
   sourceType: string;
+  effectiveStatus?: Finding['status'];
+  freshness?: {
+    state: 'current' | 'stale' | 'unknown' | 'manual';
+    observedAt: string | null;
+    ageDays: number | null;
+    expiresAt: string | null;
+  };
   /** Provenance of a manual answer: machine | pool | platform | null. */
   manualAnswerScope?: 'machine' | 'pool' | 'platform' | null;
   manualAnswerScopeId?: string | null;
@@ -54,6 +62,37 @@ export interface AssetPoolRef {
   id: string;
   name: string;
   role?: string | null;
+}
+
+export interface FindingRevision {
+  status: string;
+  effectiveStatus: Finding['status'];
+  sourceType: string;
+  reviewedAt: string | null;
+  comments: string | null;
+  findingDetails: string | null;
+  evidence: Record<string, unknown> | null;
+  mappingChain: Record<string, unknown> | null;
+  manualAnswerScope: string | null;
+}
+
+export interface FindingHistoryEvent {
+  id: string;
+  findingId: string;
+  recordedAt: string;
+  kind: 'history_started' | 'finding_removed' | 'human_review' | 'initial_observation'
+    | 'source_changed' | 'automated_verdict_changed' | 'observation';
+  before: FindingRevision | null;
+  after: FindingRevision | null;
+  control: { vulnId: string; title: string | null; benchmarkId: string | null; version: string | null } | null;
+  expiry: { kind: 'evidence_expired'; at: string; fromStatus: string; toStatus: string } | null;
+}
+
+export interface FindingHistoryPage {
+  data: FindingHistoryEvent[];
+  nextCursor: string | null;
+  asOf: string;
+  coverage: { startedAt: string; startsWithBaseline: boolean } | null;
 }
 
 export interface PlatformInfo {
@@ -78,6 +117,10 @@ export interface MachineDetail extends Machine {
     notReviewed: number;
     /** Rules the applicable benchmark expects that have no result at all. */
     notEvaluated: number;
+    staleEvidence: number;
+    undatedEvidence: number;
+    evidenceMaxAgeDays: number;
+    asOf: string;
     /** Stored results for rules outside the applicable benchmark; not scored. */
     outOfScope: number;
     /** Rules in the applicable benchmark; null when none could be resolved. */

@@ -13,21 +13,26 @@ import { MachineEntity } from '../models/Machine';
 import { requirePermission } from '../middleware/authz';
 import { loadMachineCompliance } from '../services/machineCompliance';
 import { summariseCompliance } from '../services/complianceScore';
+import { withEvidenceFreshness } from '../services/evidenceFreshness';
 
 const router = Router();
 const isMock = () => process.env.MOCK_MODE === 'true';
 
 /** Load machines + findings in a normalised shape from either store. */
 async function loadData(): Promise<{ machines: any[]; findings: any[] }> {
+  const now = new Date();
   if (isMock()) {
     return {
       machines: mockStore.machines.map((machine) => {
         const summary = summariseCompliance(mockStore.findings
           .filter((finding) => finding.machineId === machine.id)
-          .map((finding) => ({ ...finding, scopeKey: finding.controlId })), null);
+          .map((finding) => ({ ...finding, scopeKey: finding.controlId })), null, now);
         return { ...machine, complianceScore: summary.score, complianceSummary: summary };
       }),
-      findings: mockStore.findings,
+      findings: mockStore.findings.map((finding) => {
+        const current = withEvidenceFreshness(finding, now);
+        return { ...current, status: current.effectiveStatus };
+      }),
     };
   }
   const machines = await AppDataSource.getRepository(MachineEntity).find({ where: { isActive: true } });
@@ -40,7 +45,7 @@ async function loadData(): Promise<{ machines: any[]; findings: any[] }> {
     findings: machines.flatMap((machine) => {
       const detail = details.get(machine.id)!;
       return [
-        ...detail.findings,
+        ...detail.findings.map((finding) => ({ ...finding, status: finding.effectiveStatus })),
         ...detail.missingControls.map((control) => ({
           machineId: machine.id, controlId: control.id, severity: control.severity, status: 'not_evaluated',
         })),
@@ -61,6 +66,7 @@ interface RollupCounts {
   notApplicable: number;
   notReviewed: number;
   notEvaluated: number;
+  staleEvidence: number;
 }
 
 function emptyRollup(): RollupCounts {
@@ -74,6 +80,7 @@ function emptyRollup(): RollupCounts {
     notApplicable: 0,
     notReviewed: 0,
     notEvaluated: 0,
+    staleEvidence: 0,
   };
 }
 
@@ -87,6 +94,7 @@ function severityToCat(sev: string): 'I' | 'II' | 'III' {
 function tallyFindings(findings: any[]): RollupCounts {
   const r = emptyRollup();
   for (const f of findings) {
+    if (f.freshness?.state === 'stale' || f.freshness?.state === 'unknown') r.staleEvidence++;
     r.total++;
     if (f.status === 'open') {
       r.open++;
@@ -245,6 +253,7 @@ router.get('/kpis', requirePermission('dashboard:read'), async (_req, res, next)
       avgComplianceScore: avgScore(machines),
       machinesBelow80: machines.filter((m: any) => (m.complianceScore || 0) < 80).length,
       machinesNotEvaluated: machines.filter((m: any) => m.complianceSummary.notEvaluated > 0).length,
+      machinesStaleEvidence: machines.filter((m: any) => m.complianceSummary.staleEvidence > 0).length,
       machinesUnknownCoverage: machines.filter((m: any) => m.complianceSummary.basis === 'findings').length,
       machinesOffline: machines.filter((m: any) => m.status !== 'online').length,
       rollup: tallyFindings(findings),

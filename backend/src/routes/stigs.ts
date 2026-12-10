@@ -11,6 +11,7 @@
  */
 
 import { Router } from 'express';
+import { createHash } from 'crypto';
 import { In } from 'typeorm';
 import { z } from 'zod';
 import { AppDataSource } from '../database/dataSource';
@@ -36,14 +37,37 @@ import { checkForUpdates, getStigUpdateConfiguration } from '../stigs/stigUpdate
 import {
   assessApplicableStigs,
   getBenchmarkAssessmentSupport,
+  getReleaseAssessmentSupport,
   resolveApplicableStigs,
 } from '../services/stigAssessmentService';
 import {
   applyReleaseCandidate,
   listReleaseCandidates,
 } from '../stigs/stigReleaseService';
+import scapContentRouter from './scapContent';
+import { publisherTrustStatus } from '../stigs/publisherProvenance';
+import { PublisherManifestEntity } from '../models/PublisherManifest';
 
 const router = Router();
+router.use('/:benchmarkId/scap-content', scapContentRouter);
+router.get('/publisher-trust', requirePermission('dashboard:read'), (_req, res, next) => {
+  try { res.json(publisherTrustStatus()); }
+  catch (error) { next(error); }
+});
+router.get('/publisher-manifests/:hash', requirePermission('dashboard:read'), async (req, res, next) => {
+  try {
+    if (!/^[a-f0-9]{64}$/.test(req.params.hash)) throw createError('Invalid publisher manifest digest', 400, 'VALIDATION_ERROR');
+    if (process.env.MOCK_MODE === 'true') throw createError('Publisher proofs require persistent storage', 409, 'PUBLISHER_PROOF_UNAVAILABLE');
+    const proof = await AppDataSource.getRepository(PublisherManifestEntity).findOne({
+      where: { id: req.params.hash }, select: { id: true, envelope: true },
+    });
+    if (!proof) throw createError('Publisher manifest proof not found', 404, 'NOT_FOUND');
+    if (createHash('sha256').update(proof.envelope).digest('hex') !== proof.id) {
+      throw createError('Stored publisher manifest digest mismatch', 500, 'PUBLISHER_PROOF_CORRUPTED');
+    }
+    return res.type('application/jose').attachment(`${proof.id}.jws`).send(proof.envelope);
+  } catch (error) { return next(error); }
+});
 
 // ── Manual update request state; scheduled health is recorded in audit_logs ──
 export interface UpdateCheckStatus {
@@ -153,14 +177,20 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
       order: { title: 'ASC' },
     });
 
-    const data = benchmarks.map((b) => ({
+    const data = await Promise.all(benchmarks.map(async (b) => {
+      const version = await AppDataSource.getRepository(StigVersionEntity).findOne({
+        where: { benchmarkId: b.id, version: b.latestInstalledVersion ?? '' },
+      });
+      const support = version ? await getReleaseAssessmentSupport(AppDataSource, b, version)
+        : getBenchmarkAssessmentSupport(b, null);
+      return ({
       ...b,
-      automaticAssessmentSupported: getBenchmarkAssessmentSupport(b, b.latestInstalledVersion).supported,
-      assessmentUnsupportedReason: getBenchmarkAssessmentSupport(b, b.latestInstalledVersion).reason,
+      automaticAssessmentSupported: support.supported,
+      assessmentUnsupportedReason: support.reason,
       updateAvailable:
         b.latestAvailableVersion !== null &&
         b.latestAvailableVersion !== b.latestInstalledVersion,
-    }));
+    }); }));
 
     return res.json({ data, total: data.length });
   } catch (err) {
@@ -327,11 +357,14 @@ router.get('/:benchmarkId', requirePermission('dashboard:read'), async (req, res
       order: { benchmarkDate: 'DESC' },
     });
 
+    const currentVersion = versions.find((v) => v.version === benchmark.latestInstalledVersion);
+    const support = currentVersion ? await getReleaseAssessmentSupport(AppDataSource, benchmark, currentVersion)
+      : getBenchmarkAssessmentSupport(benchmark, null);
     return res.json({
       ...benchmark,
       versions,
-      automaticAssessmentSupported: getBenchmarkAssessmentSupport(benchmark, benchmark.latestInstalledVersion).supported,
-      assessmentUnsupportedReason: getBenchmarkAssessmentSupport(benchmark, benchmark.latestInstalledVersion).reason,
+      automaticAssessmentSupported: support.supported,
+      assessmentUnsupportedReason: support.reason,
     });
   } catch (err) {
     next(err);
@@ -630,11 +663,6 @@ router.post(
         return next(createError(`No active version found for benchmark ${benchmarkId}`, 404, 'NOT_FOUND'));
       }
 
-      const support = getBenchmarkAssessmentSupport(benchmark, stigVersion.version);
-      if (!support.supported) {
-        return next(createError(support.reason, 409, 'SCANNER_UNSUPPORTED'));
-      }
-
       // Get machines to scan (no OS filter — we dispatch per-OS below)
       const machineRepo = AppDataSource.getRepository(MachineEntity);
       const machines = machineIds
@@ -648,6 +676,8 @@ router.post(
       const applicableMachines: MachineEntity[] = [];
       for (const machine of machines) {
         if ((await resolveApplicableStigs(AppDataSource, machine, benchmarkId, stigVersion.version)).length) {
+          const support = await getReleaseAssessmentSupport(AppDataSource, benchmark, stigVersion, machine);
+          if (!support.supported) return next(createError(support.reason, 409, 'SCANNER_UNSUPPORTED'));
           applicableMachines.push(machine);
         }
       }

@@ -38,6 +38,7 @@ interface Kpis {
   tenantCount: number; subscriptionCount: number; resourceGroupCount: number;
   machineCount: number; avgComplianceScore: number; machinesBelow80: number;
   machinesNotEvaluated: number; machinesUnknownCoverage: number; machinesOffline: number;
+  machinesStaleEvidence: number;
   rollup: Rollup; lastScanAt: string | null;
 }
 interface TenantSummary {
@@ -191,6 +192,7 @@ export default function DashboardPage() {
         <Kpi label="CAT II open"         value={kpis.rollup.catIIOpen}  color="#ca5010" onClick={() => navigate('/inventory?findingStatus=open&severity=medium')} />
         <Kpi label="CAT III open"        value={kpis.rollup.catIIIOpen} color="#605e5c" onClick={() => navigate('/inventory?findingStatus=open&severity=low')} />
         <Kpi label="Machines with missing results" value={kpis.machinesNotEvaluated} color="#835b00" onClick={() => navigate('/inventory?findingStatus=not_evaluated')} />
+        <Kpi label="Stale / undated evidence" value={kpis.machinesStaleEvidence} color="#835b00" onClick={() => navigate('/inventory?findingStatus=stale')} />
         <Kpi label="Unknown coverage" value={kpis.machinesUnknownCoverage} color="#835b00" onClick={() => navigate('/inventory?attention=unknown')} />
         <Kpi label="Offline / unknown state" value={kpis.machinesOffline} color="#835b00" onClick={() => navigate('/inventory?attention=offline')} />
         <Kpi label="Tenants"             value={kpis.tenantCount}        onClick={() => navigate('/explorer')} />

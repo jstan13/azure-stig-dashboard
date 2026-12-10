@@ -1,7 +1,7 @@
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthenticatedTemplate, UnauthenticatedTemplate } from '@azure/msal-react';
 import { initializeIcons } from '@fluentui/react';
-import { AuthzProvider } from './auth/AuthzProvider';
+import { AuthzProvider, usePermissions } from './auth/AuthzProvider';
 import { RUNTIME_CONFIG } from './runtime-config';
 import AppShell from './components/AppShell';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -26,9 +26,15 @@ import EmassPage from './pages/EmassPage';
 import AdminPage from './pages/AdminPage';
 import SettingsPage from './pages/SettingsPage';
 import GpoReleasesPage from './pages/GpoReleasesPage';
+import ProductCoverage from './components/ProductCoverage';
 
 // Initialize Fluent UI icons
 initializeIcons();
+
+function ProductInventoryRoute() {
+  const { has } = usePermissions();
+  return <ProductCoverage canReview={has('stig:import')} />;
+}
 
 function SignedInApp() {
   const location = useLocation();
@@ -42,6 +48,7 @@ function SignedInApp() {
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/explorer" element={<CloudExplorerPage />} />
           <Route path="/inventory" element={<InventoryPage />} />
+          <Route path="/products" element={<ProductInventoryRoute />} />
           <Route path="/machines/:id" element={<MachinePage />} />
           <Route path="/pools" element={<PoolsPage />} />
           <Route path="/checklists" element={<ChecklistWorkspacePage />} />

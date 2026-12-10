@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import axios from 'axios';
 import { unzipSync } from 'fflate';
 import { logger } from '../utils/logger';
+import { resolveConfiguredPublisherArtifact, VerifiedPublisherArtifact } from './publisherProvenance';
 
 const CACHE_DIR = process.env.STIG_CACHE_DIR || path.join(process.cwd(), '.stig-cache');
 const MAX_XCCDF_BYTES = 50 * 1024 * 1024;
@@ -25,6 +26,7 @@ export interface DownloadResult {
   sha256: string;
   /** true if the file was already in cache and not re-downloaded */
   fromCache: boolean;
+  publisherProvenance: VerifiedPublisherArtifact;
 }
 
 function ensureCache(): void {
@@ -111,13 +113,19 @@ export async function downloadArchive(
  *                   file, the download is skipped.
  */
 export async function downloadStigZip(url: string, knownHash?: string): Promise<DownloadResult> {
-  const archive = await downloadArchive(url, knownHash);
-  const xccdfXml = extractXccdfArchive(fs.readFileSync(archive.filePath));
+  const publisherProvenance = await resolveConfiguredPublisherArtifact(url, 'stig-archive');
+  if (knownHash && knownHash !== publisherProvenance.artifactSha256) throw new Error('Staged package hash no longer matches the publisher-signed manifest');
+  const archive = await downloadArchive(url, publisherProvenance.artifactSha256);
+  const bytes = fs.readFileSync(archive.filePath);
+  const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (hash !== archive.sha256 || hash !== publisherProvenance.artifactSha256) throw new Error('STIG archive does not match its publisher-verified SHA-256');
+  const xccdfXml = extractXccdfArchive(bytes);
   return {
     xccdfXml,
     filename: archive.filename,
     sha256: archive.sha256,
     fromCache: archive.fromCache,
+    publisherProvenance,
   };
 }
 

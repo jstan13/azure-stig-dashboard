@@ -8,6 +8,7 @@ import {
   Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, ManyToOne, JoinColumn,
 } from 'typeorm';
 import { StigBenchmarkEntity } from './StigBenchmark';
+import type { PublisherProvenance } from './PublisherManifest';
 
 export type VersionStatus = 'pending' | 'downloading' | 'parsing' | 'active' | 'superseded' | 'error';
 
@@ -35,6 +36,7 @@ export class StigVersionEntity {
 
   /** SHA-256 hash of the downloaded ZIP, for integrity checks */
   @Column({ nullable: true }) sourceHash!: string;
+  @Column({ type: 'jsonb', nullable: true }) publisherProvenance!: PublisherProvenance | null;
 
   /** Total number of rules in this version */
   @Column({ default: 0 }) ruleCount!: number;

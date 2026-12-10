@@ -18,6 +18,27 @@
 
 export const POWERSTIG_MODULE_VERSION = '4.30.0';
 
+export type PowerStigProductBenchmark = { resource: 'Chrome' | 'Edge' | 'FireFox' };
+
+// Identities and archives verified against microsoft/PowerStig tag 4.30.0.
+const POWERSTIG_PRODUCT_RELEASES: Readonly<Record<string, readonly string[]>> = {
+  Chrome: ['V2R10', 'V2R11'],
+  Edge: ['V2R3', 'V2R4'],
+  FireFox: ['V6R6', 'V6R7'],
+};
+
+export function resolvePowerStigProductBenchmark(benchmarkId: string): PowerStigProductBenchmark | null {
+  if (benchmarkId === 'Google_Chrome_Current_Windows') return { resource: 'Chrome' };
+  if (benchmarkId === 'MS_Edge_STIG') return { resource: 'Edge' };
+  if (benchmarkId === 'MOZ_Firefox_STIG') return { resource: 'FireFox' };
+  return null;
+}
+
+export function isPowerStigProductVersionSupported(benchmarkId: string, version: string): boolean {
+  const benchmark = resolvePowerStigProductBenchmark(benchmarkId);
+  return !!benchmark && (POWERSTIG_PRODUCT_RELEASES[benchmark.resource]?.includes(version) ?? false);
+}
+
 export type PowerStigBenchmark =
   | { resource: 'WindowsServer'; osVersion: string; osRole: 'MS' | 'DC' }
   | { resource: 'WindowsClient'; osVersion: '10' | '11' };

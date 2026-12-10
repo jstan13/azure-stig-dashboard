@@ -32,6 +32,7 @@ export type FindingSource =
   | 'guest-configuration'
   | 'defender'
   | 'azure-policy'
+  | 'external-checklist'
   | 'resource-graph';
 
 /**
@@ -57,6 +58,7 @@ export const SOURCE_FIDELITY: Record<string, number> = {
   // Azure control-plane — cloud posture only, covers a thin slice of controls.
   defender: 50, // Microsoft Defender for Cloud CSPM assessment
   'azure-policy': 40, // Azure Policy compliance state
+  'external-checklist': 30, // Imported observations, not authoritative human decisions.
 
   // Inventory — presence/metadata, not a compliance verdict.
   'resource-graph': 20,

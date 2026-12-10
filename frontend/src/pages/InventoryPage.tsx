@@ -74,6 +74,10 @@ export default function InventoryPage() {
     { key: 'score', name: 'Compliance', minWidth: 100, onRender: (item: Machine) => <ComplianceBadge score={item.complianceScore} /> },
     { key: 'coverage', name: 'Missing results', minWidth: 110, onRender: (item: Machine) =>
       item.complianceSummary?.basis === 'findings' ? 'Unknown coverage' : item.complianceSummary?.notEvaluated ?? '-' },
+    { key: 'stale', name: 'Stale / undated evidence', minWidth: 150, onRender: (item: Machine) =>
+      (item.complianceSummary?.staleEvidence ?? 0) > 0
+        ? <a href={`/machines/${item.id}?findingStatus=stale`}>{item.complianceSummary!.staleEvidence}</a>
+        : item.complianceSummary?.staleEvidence ?? '-' },
     { key: 'scan', name: 'Last collection / scan attempt', minWidth: 180, onRender: (item: Machine) => item.lastScanDate ? new Date(item.lastScanDate).toLocaleString() : 'Never' },
   ];
 

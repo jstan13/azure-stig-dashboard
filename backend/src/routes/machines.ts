@@ -19,13 +19,18 @@ import { answerTransaction, loadAnswerContext } from '../services/assessmentHier
 import { loadMachineCompliance, recomputeMachineCompliance } from '../services/machineCompliance';
 import { ComplianceBreakdown, summariseCompliance } from '../services/complianceScore';
 import { matchesMachineFilters } from '../services/machineFilters';
+import { withEvidenceFreshness } from '../services/evidenceFreshness';
+import { loadFindingHistory } from '../services/findingHistory';
 import { z } from 'zod';
 
 const router = Router();
 const MOCK_MODE = () => process.env.MOCK_MODE === 'true';
+const historyParamsSchema = z.object({
+  machineId: z.string().uuid(), findingId: z.string().uuid(),
+});
 const filtersSchema = z.object({
   belowScore: z.coerce.number().min(0).max(100).optional(),
-  findingStatus: z.enum(['open', 'not_evaluated']).optional(),
+  findingStatus: z.enum(['open', 'not_evaluated', 'stale']).optional(),
   severity: z.enum(['high', 'medium', 'low']).optional(),
   attention: z.enum(['unknown', 'offline']).optional(),
 });
@@ -43,6 +48,10 @@ function summaryOf(storedFindings: number, b: ComplianceBreakdown) {
     notApplicable: b.notApplicable,
     notReviewed: b.notReviewed,
     notEvaluated: b.notEvaluated,
+    staleEvidence: b.staleEvidence,
+    undatedEvidence: b.undatedEvidence,
+    evidenceMaxAgeDays: b.evidenceMaxAgeDays,
+    asOf: b.asOf,
     outOfScope: b.outOfScope,
     expectedRules: b.expectedRules,
     scoredRules: b.scoredRules,
@@ -62,6 +71,7 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
   if (!parsed.success) return next(createError('Invalid inventory filters', 400, 'VALIDATION_ERROR'));
 
   if (MOCK_MODE()) {
+    const now = new Date();
     let machines = [...mockStore.machines];
 
     // Filtering
@@ -80,7 +90,7 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
       const findings = mockStore.findings.filter((finding) => finding.machineId === machine.id);
       const summary = summariseCompliance(findings.map((finding) => ({
         ...finding, scopeKey: finding.controlId,
-      })), null);
+      })), null, now);
       return { ...machine, complianceScore: summary.score, complianceSummary: summary };
     }).filter((machine) => matchesMachineFilters(machine, machine.complianceSummary,
       mockStore.findings.filter((finding) => finding.machineId === machine.id), parsed.data));
@@ -128,6 +138,7 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
 // GET /api/machines/:id
 router.get('/:id', requirePermission('dashboard:read'), async (req, res, next) => {
   if (MOCK_MODE()) {
+    const now = new Date();
     const machine = mockStore.machines.find((m: any) => m.id === req.params.id);
     if (!machine) return next(createError('Machine not found', 404, 'NOT_FOUND'));
 
@@ -135,12 +146,13 @@ router.get('/:id', requirePermission('dashboard:read'), async (req, res, next) =
       .filter((f: any) => f.machineId === machine.id)
       .map((f: any) => {
         const control = mockStore.controls.find((c: any) => c.id === f.controlId);
-        return { ...f, control };
+        return { ...withEvidenceFreshness(f, now), control };
       });
 
     const breakdown = summariseCompliance(
-      findings.map((f: any) => ({ scopeKey: f.controlId, status: f.status, sourceType: f.sourceType })),
+      findings.map((f: any) => ({ ...f, scopeKey: f.controlId })),
       null,
+      now,
     );
 
     return res.json({
@@ -190,6 +202,41 @@ router.get('/:id', requirePermission('dashboard:read'), async (req, res, next) =
   }
 });
 
+router.get('/:machineId/findings/:findingId/history',
+  (req, _res, next) => {
+    if (req.principal && !MOCK_MODE() && !historyParamsSchema.safeParse(req.params).success) {
+      return next(createError('Invalid finding history request', 400, 'VALIDATION_ERROR'));
+    }
+    next();
+  },
+  requirePermission('dashboard:read', scopeByMachineParam('machineId')), async (req, res, next) => {
+    if (MOCK_MODE()) return next(createError('Persistent finding history is unavailable in demo mode', 409, 'HISTORY_UNAVAILABLE'));
+    try {
+      const { machineId, findingId } = historyParamsSchema.parse(req.params);
+      const query = z.object({
+        pageSize: z.coerce.number().int().min(1).max(50).default(20),
+        beforeId: z.string().refine((value) => /^[1-9]\d{0,18}$/.test(value)
+          && BigInt(value) <= 9223372036854775807n, 'Invalid history cursor').optional(),
+        asOf: z.string().datetime({ offset: true }).optional(),
+      }).parse(req.query);
+      const now = new Date();
+      const asOf = query.asOf ? new Date(query.asOf) : now;
+      if (asOf.getTime() > now.getTime()) return next(createError('History reference time cannot be in the future', 400, 'VALIDATION_ERROR'));
+      const machine = await AppDataSource.getRepository(MachineEntity).findOneBy({ id: machineId });
+      if (!machine) return next(createError('Machine not found', 404, 'NOT_FOUND'));
+      const result = await loadFindingHistory(AppDataSource, machineId, findingId, { ...query, asOf });
+      if (!result) {
+        const finding = await AppDataSource.getRepository(FindingEntity).findOneBy({ id: findingId, machineId });
+        if (!finding) return next(createError('Finding not found', 404, 'NOT_FOUND'));
+        return next(createError('No journal exists for this finding; verify the finding history migration', 409, 'HISTORY_UNAVAILABLE'));
+      }
+      return res.json(result);
+    } catch (error) {
+      if (error instanceof z.ZodError) return next(createError('Invalid finding history request', 400, 'VALIDATION_ERROR'));
+      next(error);
+    }
+  });
+
 // PATCH /api/machines/:machineId/findings/:findingId
 router.patch('/:machineId/findings/:findingId', requirePermission('findings:write', scopeByMachineParam('machineId')), async (req, res, next) => {
   const { status, comments, findingDetails } = req.body;
@@ -218,13 +265,16 @@ router.patch('/:machineId/findings/:findingId', requirePermission('findings:writ
     if (comments !== undefined) finding.comments = comments;
     if (findingDetails !== undefined) finding.findingDetails = findingDetails;
     finding.lastUpdated = new Date().toISOString();
+    finding.reviewedAt = finding.lastUpdated;
+    finding.sourceType = 'manual';
+    finding.manualAnswerScope = 'machine';
 
     // Update machine compliance score
     const machine = mockStore.machines.find((m: any) => m.id === req.params.machineId);
     if (machine) {
       const machineFindings = mockStore.findings.filter((f: any) => f.machineId === machine.id);
       machine.complianceScore = summariseCompliance(
-        machineFindings.map((f: any) => ({ scopeKey: f.controlId, status: f.status, sourceType: f.sourceType })),
+        machineFindings.map((f: any) => ({ ...f, scopeKey: f.controlId })),
         null,
       ).score;
     }

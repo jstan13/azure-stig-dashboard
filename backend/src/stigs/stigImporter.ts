@@ -25,6 +25,10 @@ import { rebuildControlMappings } from '../data/controlMappingSeeder';
 import { POWERSTIG_MODULE_VERSION } from '../scanning/powerStigSupport';
 import { compareStigVersions, isCompatibleBenchmarkIdentity, validateRelease } from './releaseValidation';
 import { logger } from '../utils/logger';
+import {
+  persistPublisherManifest, provenanceSummary, resolveConfiguredPublisherArtifact,
+  verifyConfiguredPublisherArtifact, VerifiedPublisherArtifact,
+} from './publisherProvenance';
 
 export interface ImportOptions {
   /** Which benchmark titles to import (substring-matched against DISA catalog). */
@@ -62,12 +66,20 @@ export async function importPowerStigServer2022MemberServer(
   dataSource: DataSource,
 ): Promise<ImportResult> {
   const packageUrl = process.env.POWERSTIG_PACKAGE_URL || DEFAULT_POWERSTIG_PACKAGE_URL;
+  const declared = await resolveConfiguredPublisherArtifact(packageUrl, 'powerstig-package');
   logger.info(`[STIGImporter] Downloading PowerSTIG ${POWERSTIG_PACKAGE_VERSION}`);
   const response = await axios.get(packageUrl, {
     responseType: 'arraybuffer',
     timeout: 120_000,
+    maxContentLength: 200 * 1024 * 1024,
+    maxBodyLength: 200 * 1024 * 1024,
+    maxRedirects: 0,
     headers: { 'User-Agent': 'azure-stig-dashboard/1.0' },
   });
+  const publisherProvenance = await verifyConfiguredPublisherArtifact({
+    sourceUrl: packageUrl, sha256: crypto.createHash('sha256').update(Buffer.from(response.data)).digest('hex'),
+    benchmarkId: 'MS_Windows_Server_2022_MS_STIG', version: 'V2R8', kind: 'powerstig-package',
+  }, declared.envelope);
   const entries = unzipSync(new Uint8Array(response.data), {
     filter: (entry) => entry.name === POWERSTIG_SERVER_2022_MS_XCCDF,
   });
@@ -87,7 +99,9 @@ export async function importPowerStigServer2022MemberServer(
     parsed,
     sha256,
     `PowerSTIG-${POWERSTIG_PACKAGE_VERSION}/${POWERSTIG_SERVER_2022_MS_XCCDF}`,
+    publisherProvenance,
     dataSource,
+    packageUrl,
   );
 }
 
@@ -165,7 +179,7 @@ export async function importCatalogEntry(
   }
 
   // Download + parse
-  const { xccdfXml, sha256, filename } = await downloadStigZip(
+  const { xccdfXml, sha256, filename, publisherProvenance } = await downloadStigZip(
     entry.downloadUrl,
     options.expectedHash,
   );
@@ -179,6 +193,10 @@ export async function importCatalogEntry(
     benchmarkId: options.expectedBenchmarkId,
     version: options.expectedVersion || version,
   });
+  const verified = await verifyConfiguredPublisherArtifact({
+    sourceUrl: entry.downloadUrl, sha256, kind: 'stig-archive',
+    benchmarkId: parsed.benchmarkId, version: parsed.version,
+  }, publisherProvenance?.envelope);
 
   if (!ds) {
     // Dry run
@@ -192,13 +210,14 @@ export async function importCatalogEntry(
     };
   }
 
-  return persistParsedBenchmark(parsed, sha256, filename, ds, entry.downloadUrl, options.replacesBenchmarkId);
+  return persistParsedBenchmark(parsed, sha256, filename, verified, ds, entry.downloadUrl, options.replacesBenchmarkId);
 }
 
 async function persistRelease(
   parsed: ParsedBenchmark,
   sha256: string,
   filename: string,
+  proof: VerifiedPublisherArtifact,
   manager: EntityManager,
   sourceUrl?: string,
   replacesBenchmarkId?: string,
@@ -207,6 +226,11 @@ async function persistRelease(
   const versionRepo = manager.getRepository(StigVersionEntity);
   const controlRepo = manager.getRepository(ControlEntity);
   const auditRepo = manager.getRepository(AuditLogEntity);
+  const verified = await verifyConfiguredPublisherArtifact({
+    sourceUrl: proof.sourceUrl, sha256: proof.artifactSha256, kind: proof.kind,
+    benchmarkId: parsed.benchmarkId, version: parsed.version,
+  }, proof.envelope);
+  await persistPublisherManifest(manager, verified);
 
   let replaced = replacesBenchmarkId
     ? await benchmarkRepo.findOne({ where: { id: replacesBenchmarkId } })
@@ -272,6 +296,7 @@ async function persistRelease(
     versionRecord.releaseInfo = parsed.releaseInfo;
     versionRecord.benchmarkDate = parsed.benchmarkDate;
   }
+  versionRecord.publisherProvenance = provenanceSummary(verified);
   await versionRepo.save(versionRecord);
 
   // Upsert controls
@@ -354,6 +379,7 @@ async function persistRelease(
         controlsUpdated: updated,
         totalControls: parsed.controls.length,
         replacesBenchmarkId: replaced?.id,
+        publisherProvenance: provenanceSummary(verified),
       },
     }),
   );
@@ -375,13 +401,14 @@ async function persistParsedBenchmark(
   parsed: ParsedBenchmark,
   sha256: string,
   filename: string,
+  proof: VerifiedPublisherArtifact,
   ds: DataSource,
   sourceUrl?: string,
   replacesBenchmarkId?: string,
 ): Promise<ImportResult> {
   validateRelease(parsed);
   const committed = await ds.transaction((manager) =>
-    persistRelease(parsed, sha256, filename, manager, sourceUrl, replacesBenchmarkId),
+    persistRelease(parsed, sha256, filename, proof, manager, sourceUrl, replacesBenchmarkId),
   );
 
   logger.info(`[STIGImporter] "${parsed.title}" ${parsed.version}: ${committed.result.controlsImported} new, ${committed.result.controlsUpdated} updated controls`);

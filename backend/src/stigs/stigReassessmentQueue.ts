@@ -2,8 +2,10 @@ import cron from 'node-cron';
 import { DataSource, In, LessThanOrEqual } from 'typeorm';
 import { MachineEntity } from '../models/Machine';
 import { StigBenchmarkEntity } from '../models/StigBenchmark';
+import { ProductEntity } from '../models/Product';
 import { StigAssessmentJobEntity } from '../models/StigAssessmentJob';
-import { assessRequiredStig, AssessmentBusyError, getBenchmarkAssessmentSupport } from '../services/stigAssessmentService';
+import { assessRequiredStig, AssessmentBusyError, getBenchmarkAssessmentSupport, getReleaseAssessmentSupport } from '../services/stigAssessmentService';
+import { linuxTargetProblem } from '../scanning/openScapRunner';
 import { ApplicableStig, resolveRequiredStigs } from '../services/stigApplicability';
 import { logger } from '../utils/logger';
 
@@ -21,10 +23,11 @@ export async function reconcileStigAssessmentJobs(ds: DataSource): Promise<void>
     where: { active: true }, relations: ['versions'],
   });
   const machines = await ds.getRepository(MachineEntity).find({ where: { isActive: true } });
+  const products = await ds.getRepository(ProductEntity).find({ where: { machineId: In(machines.map((machine) => machine.id)) } });
   const repo = ds.getRepository(StigAssessmentJobEntity);
   const jobs: Array<{ machineId: string; stigVersionId: string }> = [];
   for (const machine of machines) {
-    for (const applicable of resolveRequiredStigs(benchmarks, machine)) {
+    for (const applicable of resolveRequiredStigs(benchmarks, machine, products.filter((product) => product.machineId === machine.id))) {
       jobs.push({ machineId: machine.id, stigVersionId: applicable.version.id });
     }
   }
@@ -55,40 +58,43 @@ export async function processStigAssessmentJob(
   now = new Date(),
 ): Promise<void> {
   const repo = ds.getRepository(StigAssessmentJobEntity);
-  const machine = await ds.getRepository(MachineEntity).findOne({ where: { id: job.machineId } });
-  if (!machine || !machine.isActive) {
-    job.status = 'superseded';
-    job.errorMessage = 'Machine no longer exists or is inactive';
-    await repo.save(job);
-    return;
-  }
-  const benchmarks = await ds.getRepository(StigBenchmarkEntity).find({
-    where: { active: true }, relations: ['versions'],
-  });
-  const applicable = resolveRequiredStigs(benchmarks, machine).find((s) => s.version.id === job.stigVersionId);
-  if (!applicable) {
-    job.status = 'superseded';
-    job.errorMessage = 'This release is no longer the required baseline for this machine';
-    await repo.save(job);
-    return;
-  }
-  const blocked = reassessmentBlockReason(machine, applicable);
-  if (blocked) {
-    job.status = 'blocked';
-    job.errorMessage = blocked;
+  try {
+    const machine = await ds.getRepository(MachineEntity).findOne({ where: { id: job.machineId } });
+    if (!machine || !machine.isActive) {
+      job.status = 'superseded';
+      job.errorMessage = 'Machine no longer exists or is inactive';
+      await repo.save(job);
+      return;
+    }
+    const [benchmarks, products] = await Promise.all([
+      ds.getRepository(StigBenchmarkEntity).find({ where: { active: true }, relations: ['versions'] }),
+      ds.getRepository(ProductEntity).find({ where: { machineId: machine.id } }),
+    ]);
+    const applicable = resolveRequiredStigs(benchmarks, machine, products).find((s) => s.version.id === job.stigVersionId);
+    if (!applicable) {
+      job.status = 'superseded';
+      job.errorMessage = 'This release is no longer the required baseline for this machine';
+      await repo.save(job);
+      return;
+    }
+    const support = await getReleaseAssessmentSupport(ds, applicable.benchmark, applicable.version, machine);
+    const blocked = machine.status === 'offline' ? 'Machine is offline; awaiting connectivity'
+      : support.reason ?? (machine.osType.toLowerCase() === 'linux' ? linuxTargetProblem(machine) : null);
+    if (blocked) {
+      job.status = 'blocked';
+      job.errorMessage = blocked;
+      job.nextAttemptAt = new Date(now.getTime() + RETRY_MS);
+      await repo.save(job);
+      logger.warn(`[STIGQueue] ${machine.name}: ${blocked}`);
+      return;
+    }
+    job.status = 'running';
+    job.startedAt = now;
+    job.completedAt = null;
+    job.errorMessage = null;
+    job.attempts++;
     job.nextAttemptAt = new Date(now.getTime() + RETRY_MS);
     await repo.save(job);
-    logger.warn(`[STIGQueue] ${machine.name}: ${blocked}`);
-    return;
-  }
-  job.status = 'running';
-  job.startedAt = now;
-  job.completedAt = null;
-  job.errorMessage = null;
-  job.attempts++;
-  job.nextAttemptAt = new Date(now.getTime() + RETRY_MS);
-  await repo.save(job);
-  try {
     await assessRequiredStig(ds, machine, applicable);
     job.status = 'completed';
     job.completedAt = new Date();
@@ -97,7 +103,7 @@ export async function processStigAssessmentJob(
     job.status = error instanceof AssessmentBusyError ? 'pending' : 'failed';
     job.errorMessage = (error instanceof Error ? error.message : String(error)).slice(0, 2000);
     job.nextAttemptAt = new Date(Date.now() + (error instanceof AssessmentBusyError ? 60_000 : RETRY_MS));
-    logger.error(`[STIGQueue] ${machine.name}/${applicable.version.version}: ${job.errorMessage}`);
+    logger.error(`[STIGQueue] ${job.machineId}/${job.stigVersionId}: ${job.errorMessage}`);
   }
   await repo.save(job);
 }

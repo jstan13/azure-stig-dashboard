@@ -31,6 +31,7 @@ import {
 } from '@fluentui/react';
 import { PieChart, Pie, Cell, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { api } from '../hooks/useApi';
+import ScapContentManager from '../components/ScapContentManager';
 
 interface StigBenchmarkDetail {
   benchmarkId: string;
@@ -54,6 +55,7 @@ interface StigVersionSummary {
   catIICount: number;
   catIIICount: number;
   status: 'active' | 'superseded' | 'pending' | 'error';
+  publisherProvenance?: { state: string; publisher: string; manifestSha256: string } | null;
 }
 
 interface Control {
@@ -358,6 +360,13 @@ export default function StigDetailPage() {
           {' '}This benchmark remains available for control review and imported/manual assessment evidence.
         </MessageBar>
       )}
+      {!/windows/i.test(`${benchmark.title} ${benchmark.benchmarkId}`)
+        && /linux|red.?hat|rhel|ubuntu|suse|oracle/i.test(`${benchmark.title} ${benchmark.platform} ${benchmark.benchmarkId}`)
+        && <ScapContentManager benchmarkId={benchmark.benchmarkId} versions={benchmark.versions}
+          onChanged={() => {
+            void api.get<StigBenchmarkDetail>(`/api/stigs/${benchmarkId}`).then((res) => setBenchmark(res.data))
+              .catch(() => setScanMessage('Error: Unable to refresh scanner support; reload this benchmark.'));
+          }} />}
 
       <Pivot>
         {/* ── Controls Tab ───────────────────────────────────────────── */}
@@ -373,6 +382,7 @@ export default function StigDetailPage() {
               />
               <Dropdown
                 placeholder="Severity"
+                ariaLabel="Severity"
                 options={severityOptions}
                 selectedKey={severity}
                 onChange={(_e, opt) => { setSeverity(String(opt?.key ?? '')); setPage(1); }}
@@ -380,6 +390,7 @@ export default function StigDetailPage() {
               />
               <Dropdown
                 placeholder="Check Type"
+                ariaLabel="Check Type"
                 options={checkTypeOptions}
                 selectedKey={checkType}
                 onChange={(_e, opt) => { setCheckType(String(opt?.key ?? '')); setPage(1); }}
@@ -507,6 +518,11 @@ export default function StigDetailPage() {
                     {new Date(v.benchmarkDate).toLocaleDateString()}
                   </Text>
                   <Text style={{ minWidth: 80 }}>{v.ruleCount} rules</Text>
+                  <Text title={v.publisherProvenance?.manifestSha256}>
+                    {v.publisherProvenance?.state === 'verified'
+                      ? `Publisher verified at activation: ${v.publisherProvenance.publisher}`
+                      : 'Publisher unverified (legacy content)'}
+                  </Text>
                   <span
                     style={{
                       background: v.status === 'active' ? '#107c10' : '#605e5c',

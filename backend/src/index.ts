@@ -45,11 +45,13 @@ import poolsRouter from './routes/pools';
 import checklistsRouter from './routes/checklists';
 import updatesRouter from './routes/updates';
 import powerScheduleRouter from './routes/powerSchedule';
+import productsRouter from './routes/products';
 import { gpoRouter, gpoAgentRouter } from './routes/gpo';
 
 import { startStigUpdateScheduler } from './stigs/stigUpdateScheduler';
 import { startScanScheduler } from './scanning/scanScheduler';
 import { startGpoScheduler } from './gpo/gpoScheduler';
+import { startChecklistRetentionScheduler } from './checklists/retention';
 
 // ─── Production safety: MOCK_MODE needs an explicit opt-in (Audit #1) ─────
 // Demo deployments legitimately pair MOCK_MODE with NODE_ENV=production, so the
@@ -121,6 +123,9 @@ const defaultJsonParser = json({ limit: '1mb' });
 app.use((req, res, next) => {
   // Large CKLB imports are parsed by their router only after authentication.
   if (req.path === '/api/checklists' || req.path.startsWith('/api/checklists/')) return next();
+  // Executable Linux XML uploads are bounded and parsed after authorization in their router.
+  if (/^\/api\/stigs\/[^/]+\/scap-content\//.test(req.path)) return next();
+  if (/^\/api\/export\/assessments\/(?:import-preview|import)$/.test(req.path)) return next();
   defaultJsonParser(req, res, next);
 });
 app.use(morgan('combined', { stream: { write: (msg) => logger.http(msg.trim()) } }));
@@ -232,6 +237,7 @@ app.use('/api/collections', collectionsRouter);
 app.use('/api/pools', poolsRouter);
 app.use('/api/updates', updatesRouter);
 app.use('/api/power-schedule', powerScheduleRouter);
+app.use('/api/products', productsRouter);
 app.use('/api/gpo/agent', gpoAgentRouter);
 app.use('/api/gpo', gpoRouter);
 
@@ -255,6 +261,7 @@ async function bootstrap() {
       startGpoScheduler(AppDataSource);
       // Automated compliance scans (opt-in via SCAN_SCHEDULE_ENABLED=true)
       startScanScheduler();
+      startChecklistRetentionScheduler(AppDataSource);
     }
   } catch (err) {
     logger.error('Failed to start application', err);

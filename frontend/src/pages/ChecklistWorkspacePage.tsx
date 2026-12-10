@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import {
   Checkbox, DefaultButton, Dropdown, MessageBar, MessageBarType, Pivot, PivotItem,
@@ -15,6 +15,7 @@ interface Checklist {
   id: string; collectionId: string | null; hostName: string; sourceFilename: string; sourceId: string;
   importedAt: string; importedBy: string; revision: number; ruleCount: number; reviewedCount: number;
   technologyArea: string; benchmarks: Benchmark[];
+  machineId: string | null; archivedAt: string | null; legalHold: boolean; holdReason: string | null; lastActivityAt: string;
 }
 interface Rule { key: string; vulnId: string; ruleId: string; ruleVersion: string; title: string; instances: number }
 interface Target extends State {
@@ -29,11 +30,16 @@ interface Preview { previewHash: string; requestId: string; targets: PreviewTarg
 interface Batch {
   id: string; actor: string; createdAt: string; rationale: string; undoneAt: string | null; canUndo: boolean;
   changes: { ruleId: string; checklistId: string; before: State; after: State }[];
+  purgedChecklistIds: string[];
 }
+interface InventoryMachine { id: string; name: string; resourceId: string; osType: string; osVersion: string | null }
+interface Filters { machineId: string; poolId: string; os: string; application: string; linkState: string; lifecycle: string }
+interface Retention { enabled: boolean; inactiveDays: number; graceDays: number; archiveCandidates: number; purgeCandidates: number; held: number }
 interface Config {
   enabled: boolean; available: boolean; canImport: boolean; canImportGlobally: boolean;
   collections: { id: string; name: string }[];
   limits: { files: number; fileBytes: number; totalBytes: number; targets: number };
+  canManageLifecycle: boolean; pools: { id: string; name: string }[]; retention: Omit<Retention, 'archiveCandidates' | 'purgeCandidates' | 'held'>;
 }
 interface SourceFile { filename: string; content: string }
 interface ImportPreview {
@@ -94,6 +100,20 @@ export default function ChecklistWorkspacePage() {
   const [batches, setBatches] = useState<Batch[]>([]);
   const [batchOffset, setBatchOffset] = useState(0);
   const [moreBatches, setMoreBatches] = useState(false);
+  const [filters, setFilters] = useState<Filters>({ machineId: '', poolId: '', os: '', application: '', linkState: 'all', lifecycle: 'active' });
+  const [inventorySearch, setInventorySearch] = useState('');
+  const [inventory, setInventory] = useState<InventoryMachine[]>([]);
+  const [inventoryMore, setInventoryMore] = useState(false);
+  const [linkDoc, setLinkDoc] = useState<Checklist | null>(null);
+  const [linkSearch, setLinkSearch] = useState('');
+  const [candidates, setCandidates] = useState<InventoryMachine[]>([]);
+  const [candidatesMore, setCandidatesMore] = useState(false);
+  const [linkMachine, setLinkMachine] = useState('');
+  const [linkConfirmed, setLinkConfirmed] = useState(false);
+  const [retention, setRetention] = useState<Retention | null>(null);
+  const filterParams = useMemo(() => ({
+    ...filters, machineId: filters.machineId || undefined, poolId: filters.poolId || undefined, os: filters.os || undefined,
+  }), [filters]);
 
   const allowed = (permission: 'findings:write' | 'export:generate', doc: Checklist) =>
     !!me && (me.permissions.includes(permission) || (!!doc.collectionId && me.collections.some((collection) =>
@@ -101,6 +121,11 @@ export default function ChecklistWorkspacePage() {
   function invalidate() { setPreview(null); setConfirmed(false); setOverwriteReviewed(false); }
   function clearSelection() { setSelectedTargets([]); invalidate(); }
   function invalidateImport() { setImportPreview(null); setImportConfirmed(false); setSources([]); }
+  function changeFilter(field: keyof Filters, value: string) {
+    setFilters((current) => ({ ...current, [field]: value }));
+    setDocs([]); setLibraryOffset(0); setBenchmarkKey(''); setRuleKey(''); setGroups([]); setRules([]); setTargets([]);
+    setRuleOffset(0); setTargetOffset(0); clearSelection(); setExportDocs([]); setLinkDoc(null);
+  }
 
   useEffect(() => {
     if (!RUNTIME_CONFIG.CKLB_WORKSPACE_ENABLED) return;
@@ -116,45 +141,78 @@ export default function ChecklistWorkspacePage() {
     const controller = new AbortController();
     const timer = setTimeout(() => {
       void api.get<{ data: Checklist[]; total: number }>('/api/checklists', {
-        params: { search: librarySearch, offset: libraryOffset }, signal: controller.signal,
+        params: { ...filterParams, search: librarySearch, offset: libraryOffset }, signal: controller.signal,
       }).then((response) => { setDocs(response.data.data); setLibraryTotal(response.data.total); })
         .catch((err: unknown) => { if (!controller.signal.aborted) { setDocs([]); setError(`Library: ${apiErrorMessage(err)}`); } });
     }, 200);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [config?.available, tab, librarySearch, libraryOffset, reload]);
+  }, [config?.available, tab, librarySearch, libraryOffset, reload, filterParams]);
 
   useEffect(() => {
     if (!config?.available || tab !== 'assessment') return;
     const controller = new AbortController();
-    void api.get<{ data: Benchmark[] }>('/api/checklists/groups', { signal: controller.signal })
+    void api.get<{ data: Benchmark[] }>('/api/checklists/groups', { params: filterParams, signal: controller.signal })
       .then((response) => setGroups(response.data.data))
       .catch((err: unknown) => { if (!controller.signal.aborted) { setGroups([]); setError(`Benchmarks: ${apiErrorMessage(err)}`); } });
     return () => controller.abort();
-  }, [config?.available, tab, reload]);
+  }, [config?.available, tab, reload, filterParams]);
 
   useEffect(() => {
     if (!config?.available || tab !== 'assessment' || !benchmarkKey) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       void api.get<{ data: Rule[]; hasMore: boolean }>('/api/checklists/rules', {
-        params: { benchmarkKey, search: ruleSearch, offset: ruleOffset }, signal: controller.signal,
+        params: { ...filterParams, benchmarkKey, search: ruleSearch, offset: ruleOffset }, signal: controller.signal,
       }).then((response) => { setRules(response.data.data); setMoreRules(response.data.hasMore); })
         .catch((err: unknown) => { if (!controller.signal.aborted) { setRules([]); setError(`Rules: ${apiErrorMessage(err)}`); } });
     }, 200);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [config?.available, tab, benchmarkKey, ruleSearch, ruleOffset, reload]);
+  }, [config?.available, tab, benchmarkKey, ruleSearch, ruleOffset, reload, filterParams]);
 
   useEffect(() => {
     if (!config?.available || tab !== 'assessment' || !ruleKey) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       void api.get<{ data: Target[]; total: number }>('/api/checklists/targets', {
-        params: { ruleKey, search: targetSearch, offset: targetOffset }, signal: controller.signal,
+        params: { ...filterParams, ruleKey, search: targetSearch, offset: targetOffset }, signal: controller.signal,
       }).then((response) => { setTargets(response.data.data); setTargetTotal(response.data.total); })
         .catch((err: unknown) => { if (!controller.signal.aborted) { setTargets([]); setError(`Comparison: ${apiErrorMessage(err)}`); } });
     }, 200);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [config?.available, tab, ruleKey, targetSearch, targetOffset, reload]);
+  }, [config?.available, tab, ruleKey, targetSearch, targetOffset, reload, filterParams]);
+
+  useEffect(() => {
+    if (!config?.available) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void api.get<{ data: InventoryMachine[]; hasMore: boolean }>('/api/checklists/inventory', {
+        params: { search: inventorySearch }, signal: controller.signal,
+      }).then((response) => { setInventory(response.data.data); setInventoryMore(response.data.hasMore); })
+        .catch((err: unknown) => { if (!controller.signal.aborted) { setInventory([]); setError(`Inventory: ${apiErrorMessage(err)}`); } });
+    }, 200);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [config?.available, inventorySearch, reload]);
+
+  useEffect(() => {
+    if (!linkDoc) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void api.get<{ data: InventoryMachine[]; hasMore: boolean }>('/api/checklists/inventory', {
+        params: { checklistId: linkDoc.id, search: linkSearch }, signal: controller.signal,
+      }).then((response) => { setCandidates(response.data.data); setCandidatesMore(response.data.hasMore); })
+        .catch((err: unknown) => { if (!controller.signal.aborted) { setCandidates([]); setError(`Inventory suggestions: ${apiErrorMessage(err)}`); } });
+    }, 200);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [linkDoc, linkSearch]);
+
+  useEffect(() => {
+    if (!config?.available || !config.canManageLifecycle) return;
+    const controller = new AbortController();
+    void api.get<Retention>('/api/checklists/retention', { signal: controller.signal })
+      .then((response) => setRetention(response.data))
+      .catch((err: unknown) => { if (!controller.signal.aborted) setError(`Retention preview: ${apiErrorMessage(err)}`); });
+    return () => controller.abort();
+  }, [config?.available, config?.canManageLifecycle, reload]);
 
   useEffect(() => {
     if (!config?.available || tab !== 'history') return;
@@ -271,6 +329,31 @@ export default function ChecklistWorkspacePage() {
       clearSelection(); setReload((value) => value + 1);
     });
   }
+  async function saveLink() {
+    if (!linkDoc || !linkConfirmed || !linkMachine) return;
+    await perform('Inventory link', async () => {
+      await api.patch(`/api/checklists/${linkDoc.id}/inventory-link`, {
+        machineId: linkMachine === 'unlinked' ? null : linkMachine, revision: linkDoc.revision, confirmed: true,
+      });
+      setLinkDoc(null); clearSelection(); setExportDocs([]); setReload((value) => value + 1);
+      setMessage('Confirmed inventory link saved. No inventory records, scan findings, or inherited answers were changed.');
+    });
+  }
+  async function lifecycle(doc: Checklist, action: 'archive' | 'restore' | 'hold') {
+    const description = action === 'archive' ? 'Archive this checklist? When retention is enabled, its source and rules become eligible for deletion after 30 days.'
+      : action === 'restore' ? 'Restore this checklist and restart its 365-day inactivity window?'
+      : doc.legalHold ? 'Release this legal hold? An expired archive may be purged on the next enabled retention pass.' : 'Place this checklist on legal hold to prevent automated archiving and deletion?';
+    const reason = window.prompt(`${description}\nEnter a reason to confirm (Cancel makes no change):`);
+    if (reason === null) return;
+    if (!reason.trim()) { setError('A reason is required for lifecycle changes'); return; }
+    await perform('Checklist lifecycle', async () => {
+      await api.post(`/api/checklists/${doc.id}/lifecycle`, {
+        action, reason, revision: doc.revision, confirmed: true, ...(action === 'hold' ? { enabled: !doc.legalHold } : {}),
+      });
+      clearSelection(); setExportDocs([]); setLinkDoc(null); setReload((value) => value + 1);
+      setMessage('Checklist lifecycle updated; immutable originals and audit history were not rewritten.');
+    });
+  }
 
   if (!RUNTIME_CONFIG.CKLB_WORKSPACE_ENABLED) return <MessageBar>The experimental CKLB workspace is disabled. Enable CKLB_WORKSPACE_ENABLED on the backend and frontend (VITE_CKLB_WORKSPACE_ENABLED for local builds).</MessageBar>;
   return <Stack tokens={{ childrenGap: 16 }} styles={{ root: { padding: 24 } }}>
@@ -284,6 +367,33 @@ export default function ChecklistWorkspacePage() {
     {!config && !error && <Spinner label="Loading checklist workspace configuration" />}
     {config && !config.available && <MessageBar messageBarType={MessageBarType.error}>{!config.enabled ? 'The backend feature flag is disabled.' : 'This workspace needs a real PostgreSQL-backed application. Demo mode cannot persist assessment files.'}</MessageBar>}
     {busy && <Spinner label="Processing explicit checklist selection" />}
+    {config?.available && tab !== 'history' && <fieldset disabled={busy}>
+      <legend>Checklist scope filters</legend>
+      <p>Inventory filters use confirmed Azure/Arc links only. Application/technology searches checklist-declared metadata, not installed software. Changing these scope filters clears selections.</p>
+      <Stack horizontal wrap tokens={{ childrenGap: 12 }}>
+        <TextField label="Find inventory machine" value={inventorySearch} onChange={(_, value) => {
+          setInventorySearch(value ?? ''); setInventory([]); setInventoryMore(false);
+          if (filters.machineId) changeFilter('machineId', '');
+        }} />
+        <Dropdown label="Linked inventory machine" selectedKey={filters.machineId} styles={{ root: { minWidth: 240 } }}
+          options={[{ key: '', text: 'Any machine' }, ...inventory.map((machine) => ({ key: machine.id, text: `${machine.name} (${machine.osType}) / ${machine.id}` }))]}
+          onChange={(_, option) => changeFilter('machineId', String(option!.key))} />
+        <Dropdown label="Inventory pool (including descendants)" selectedKey={filters.poolId} styles={{ root: { minWidth: 240 } }}
+          options={[{ key: '', text: 'Any pool' }, ...config.pools.map((pool) => ({ key: pool.id, text: pool.name }))]}
+          onChange={(_, option) => changeFilter('poolId', String(option!.key))} />
+        <Dropdown label="Linked inventory OS" selectedKey={filters.os}
+          options={[{ key: '', text: 'Any OS' }, { key: 'windows', text: 'Windows' }, { key: 'linux', text: 'Linux' }]}
+          onChange={(_, option) => changeFilter('os', String(option!.key))} />
+        <TextField label="Declared application / technology" value={filters.application} onChange={(_, value) => changeFilter('application', value ?? '')} />
+        <Dropdown label="Inventory link state" selectedKey={filters.linkState}
+          options={[{ key: 'all', text: 'Linked and unlinked' }, { key: 'linked', text: 'Linked only' }, { key: 'unlinked', text: 'Unlinked only' }]}
+          onChange={(_, option) => changeFilter('linkState', String(option!.key))} />
+        <Dropdown label="Checklist lifecycle" selectedKey={filters.lifecycle}
+          options={[{ key: 'active', text: 'Active' }, { key: 'archived', text: 'Archived' }, { key: 'all', text: 'Active and archived' }]}
+          onChange={(_, option) => changeFilter('lifecycle', String(option!.key))} />
+      </Stack>
+      {inventoryMore && <p>Showing the first 100 authorized inventory matches; refine the machine search.</p>}
+    </fieldset>}
     {config?.available && <Pivot selectedKey={tab} onLinkClick={(item) => {
       if (item && !busy) { setTab(item.props.itemKey!); clearSelection(); setExportDocs([]); }
     }}>
@@ -291,10 +401,10 @@ export default function ChecklistWorkspacePage() {
         <Stack tokens={{ childrenGap: 12 }}>
           {config.canImport && <fieldset disabled={busy}>
             <legend>Import original CKLB documents</legend>
-            <p>Up to 100 files, 10 MiB each, 100 MiB total. Changed source files become separate documents, not replacements.</p>
+            <p>Up to 100 files, 10 MiB each, 100 MiB total. Changed source files become separate documents, not replacements. All uploads start unlinked; inventory links never change the chosen authorization boundary.</p>
             <Dropdown label="Import authorization boundary" placeholder="Choose a collection or deliberate global-only storage" disabled={busy}
               selectedKey={importScope || undefined} options={[
-                ...(config.canImportGlobally ? [{ key: 'global', text: 'Unlinked: global permissions only' }] : []),
+                ...(config.canImportGlobally ? [{ key: 'global', text: 'Global-only authorization (no collection boundary)' }] : []),
                 ...config.collections.map((collection) => ({ key: collection.id, text: collection.name })),
               ]} onChange={(_, option) => { setImportScope(String(option!.key)); invalidateImport(); }} />
             <label htmlFor="cklb-files">CKLB files</label>
@@ -316,6 +426,27 @@ export default function ChecklistWorkspacePage() {
             </>}
           </fieldset>}
           <h2>Individual checklist library</h2>
+          <MessageBar>
+            Automatic retention is {config.retention.enabled ? 'enabled' : 'disabled'}: archive after {config.retention.inactiveDays} days without assessment activity,
+            then delete source documents and rules after {config.retention.graceDays} archived days. Legal holds and audit records are preserved.
+            {retention && <p>Read-only preview: {retention.archiveCandidates} archive candidate(s), {retention.purgeCandidates} purge candidate(s), {retention.held} on legal hold. The enabled worker checks hourly.</p>}
+          </MessageBar>
+          {linkDoc && <fieldset disabled={busy}>
+            <legend>Confirm inventory link for {linkDoc.hostName} / {linkDoc.sourceFilename}</legend>
+            <p>Checklist: {linkDoc.id}. Current inventory ID: {linkDoc.machineId ?? 'Unlinked'}. Name matches are suggestions only; confirm the full Azure resource ID.</p>
+            <TextField label="Search inventory for this checklist" value={linkSearch} onChange={(_, value) => {
+              setLinkSearch(value ?? ''); setLinkMachine(''); setLinkConfirmed(false); setCandidates([]); setCandidatesMore(false);
+            }} />
+            {candidatesMore && <p>Showing the first 100 suggestions; refine the search before choosing an exact resource.</p>}
+            <Dropdown label="Inventory link candidate" placeholder="Choose a verified resource or deliberate unlink" selectedKey={linkMachine || null} options={[
+              { key: 'unlinked', text: 'Unlinked (no inventory association)' },
+              ...candidates.map((machine) => ({ key: machine.id, text: `${machine.name} / ${machine.resourceId}` })),
+            ]} onChange={(_, option) => { setLinkMachine(String(option!.key)); setLinkConfirmed(false); }} />
+            <Checkbox label="I verified this exact inventory resource (or deliberate unlink); do not change assessments or authorization boundaries"
+              disabled={!linkMachine || busy} checked={linkConfirmed} onChange={(_, value) => setLinkConfirmed(!!value)} />
+            <PrimaryButton text="Confirm inventory link" disabled={!linkMachine || !linkConfirmed || busy} onClick={() => void saveLink()} />
+            <DefaultButton text="Cancel inventory link" disabled={busy} onClick={() => setLinkDoc(null)} />
+          </fieldset>}
           <TextField label="Filter host, source filename or technology area" value={librarySearch} disabled={busy}
             onChange={(_, value) => { setLibrarySearch(value ?? ''); setLibraryOffset(0); setDocs([]); }} />
           <p>{libraryTotal} document(s). {exportIds.length} explicitly selected for ZIP export. Selections persist across pages and filters; every selected source is listed below.</p>
@@ -329,7 +460,7 @@ export default function ChecklistWorkspacePage() {
             <DefaultButton text="Clear export selection" disabled={busy} onClick={() => setExportDocs([])} />
           </details>}
           <div style={{ overflowX: 'auto' }}><table style={table}><caption>Imported source documents and current revisions</caption>
-            <thead><tr>{['Select', 'Host / checklist identity', 'STIG / release', 'Reviews', 'Source / provenance', 'Export'].map((value) => <th style={cell} key={value}>{value}</th>)}</tr></thead>
+            <thead><tr>{['Select', 'Host / checklist identity', 'STIG / release', 'Reviews', 'Source / provenance', 'Inventory / lifecycle', 'Export'].map((value) => <th style={cell} key={value}>{value}</th>)}</tr></thead>
             <tbody>{docs.map((doc) => <tr key={doc.id}>
               <td style={cell}><Checkbox ariaLabel={`Export ${doc.hostName} ${doc.id}`} checked={exportIds.includes(doc.id)}
                 disabled={busy || !allowed('export:generate', doc) || (exportDocs.length >= 100 && !exportIds.includes(doc.id))}
@@ -338,6 +469,18 @@ export default function ChecklistWorkspacePage() {
               <td style={cell}>{doc.benchmarks.map((benchmark, index) => <p key={index}>{benchmark.title} / V{benchmark.version}<br />{benchmark.releaseInfo}</p>)}</td>
               <td style={cell}>{doc.reviewedCount}/{doc.ruleCount}<br />Revision {doc.revision}</td>
               <td style={cell}>{doc.sourceFilename}<br />{doc.importedBy}<br />{doc.importedAt}<br />Boundary: {doc.collectionId ?? 'global-only'}</td>
+              <td style={cell}>
+                {doc.machineId ?? 'Unlinked'}<br />{doc.archivedAt ? `Archived ${doc.archivedAt}` : 'Active'}<br />
+                Last activity: {doc.lastActivityAt}<br />{doc.legalHold && <>Legal hold: {doc.holdReason}<br /></>}
+                {!doc.archivedAt && allowed('findings:write', doc) && <DefaultButton text="Manage inventory link" disabled={busy} onClick={() => {
+                  setLinkDoc(doc); setLinkSearch(''); setCandidates([]); setCandidatesMore(false); setLinkMachine(''); setLinkConfirmed(false);
+                }} />}
+                {config.canManageLifecycle && <>
+                  <DefaultButton text={doc.archivedAt ? 'Restore' : 'Archive'} disabled={busy || (!doc.archivedAt && doc.legalHold)}
+                    onClick={() => void lifecycle(doc, doc.archivedAt ? 'restore' : 'archive')} />
+                  <DefaultButton text={doc.legalHold ? 'Release legal hold' : 'Place legal hold'} disabled={busy} onClick={() => void lifecycle(doc, 'hold')} />
+                </>}
+              </td>
               <td style={cell}><DefaultButton text="Download CKLB" disabled={busy || !allowed('export:generate', doc)} onClick={() => void download([doc.id], false)} /></td>
             </tr>)}</tbody>
           </table></div>
@@ -370,7 +513,7 @@ export default function ChecklistWorkspacePage() {
               <thead><tr>{['Select', 'Host / source', 'Current status', 'Finding Details', 'Comments', 'Last assessment'].map((value) => <th style={cell} key={value}>{value}</th>)}</tr></thead>
               <tbody>{targets.map((target) => <tr key={target.id}>
                 <td style={cell}><Checkbox ariaLabel={`Select ${target.checklist.hostName} from ${target.checklist.sourceFilename} ${target.checklistId}`}
-                  disabled={busy || !allowed('findings:write', target.checklist) || (selected.length >= config.limits.targets && !selected.includes(target.id))} checked={selected.includes(target.id)}
+                  disabled={busy || !!target.checklist.archivedAt || !allowed('findings:write', target.checklist) || (selected.length >= config.limits.targets && !selected.includes(target.id))} checked={selected.includes(target.id)}
                   onChange={(_, value) => {
                     setSelectedTargets((items) => value ? [...items.filter((item) => item.id !== target.id), target] : items.filter((item) => item.id !== target.id));
                     invalidate();
@@ -438,6 +581,7 @@ export default function ChecklistWorkspacePage() {
           {batches.map((batch) => <details key={batch.id}>
             <summary>{batch.createdAt} / {batch.actor} / {batch.changes.length} changed instance(s) / {batch.undoneAt ? 'Undone' : 'Applied'} / {batch.id}</summary>
             <p style={evidenceStyle}>{batch.rationale}</p>
+            {batch.purgedChecklistIds.length > 0 && <p>Sources purged by retention (audit evidence remains; undo unavailable): {batch.purgedChecklistIds.join(', ')}</p>}
             <table style={table}><caption>Batch before and after evidence</caption><thead><tr>{['Checklist / rule instance', 'Before', 'After'].map((value) => <th style={cell} key={value}>{value}</th>)}</tr></thead>
               <tbody>{batch.changes.map((change) => <tr key={change.ruleId}>
                 <td style={cell}>{change.checklistId}<br />{change.ruleId}</td>

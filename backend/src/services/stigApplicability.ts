@@ -2,6 +2,8 @@ import { DataSource } from 'typeorm';
 import { MachineEntity } from '../models/Machine';
 import { StigBenchmarkEntity } from '../models/StigBenchmark';
 import { StigVersionEntity } from '../models/StigVersion';
+import { ProductEntity } from '../models/Product';
+import { machineProducts, resolveProductStigs } from './productCoverage';
 import {
   compareStigVersions,
   isPowerStigVersionSupported,
@@ -33,7 +35,7 @@ export function isOperatingSystemBenchmark(benchmark: Pick<StigBenchmarkEntity, 
 }
 
 export function benchmarkAppliesToMachine(
-  machine: Pick<MachineEntity, 'osType' | 'osVersion' | 'isArcConnected'>,
+  machine: Pick<MachineEntity, 'osType' | 'osVersion' | 'isArcConnected'> & Partial<Pick<MachineEntity, 'resourceId'>>,
   benchmark: Pick<StigBenchmarkEntity, 'benchmarkId' | 'title' | 'category' | 'platform'>,
   requireScanner = true,
 ): boolean {
@@ -82,8 +84,8 @@ export function benchmarkAppliesToMachine(
     if (benchmarkRelease && machineRelease !== benchmarkRelease) return false;
   }
 
-  // The current OpenSCAP runner executes through Azure Arc Run Command.
-  if (requireScanner && machineIsLinux && !machine.isArcConnected) return false;
+  if (requireScanner && machineIsLinux && !machine.isArcConnected
+    && !/^\/subscriptions\/[^/]+\/resourceGroups\/[^/]+\/providers\/Microsoft\.Compute\/virtualMachines\/[^/]+$/i.test(machine.resourceId ?? '')) return false;
   return true;
 }
 
@@ -91,6 +93,7 @@ export function benchmarkAppliesToMachine(
 export function resolveRequiredStigs(
   benchmarks: StigBenchmarkEntity[],
   machine: Pick<MachineEntity, 'osType' | 'osVersion' | 'isArcConnected'>,
+  products: ProductEntity[] = [],
 ): ApplicableStig[] {
   const selections = new Map<string, ApplicableStig>();
   for (const benchmark of benchmarks) {
@@ -106,7 +109,8 @@ export function resolveRequiredStigs(
       selections.set(family, { benchmark, version });
     }
   }
-  return [...selections.values()];
+  return [...selections.values(), ...resolveProductStigs(benchmarks, products)]
+    .filter((item, index, all) => all.findIndex((s) => s.version.id === item.version.id) === index);
 }
 
 export async function resolveApplicableStigs(
@@ -116,11 +120,15 @@ export async function resolveApplicableStigs(
   versionName?: string,
 ): Promise<ApplicableStig[]> {
   const benchmarks = await dataSource.getRepository(StigBenchmarkEntity).find({ relations: ['versions'] });
-  if (!benchmarkId && !versionName) return resolveRequiredStigs(benchmarks, machine);
+  const products = await machineProducts(dataSource, machine.id);
+  const productStigs = resolveProductStigs(benchmarks, products)
+    .filter((s) => (!benchmarkId || s.benchmark.benchmarkId === benchmarkId)
+      && (!versionName || s.version.version === versionName));
+  if (!benchmarkId && !versionName) return resolveRequiredStigs(benchmarks, machine, products);
   const activeBenchmarks = benchmarks.filter((benchmark) => benchmark.active);
   const selectedPowerStigFamilies = new Set<string>();
 
-  return activeBenchmarks.flatMap((benchmark) => {
+  const osStigs = activeBenchmarks.flatMap((benchmark) => {
     if (benchmarkId && benchmark.benchmarkId !== benchmarkId) return [];
     if (!benchmarkAppliesToMachine(machine, benchmark)) return [];
     const powerStigBenchmark = resolvePowerStigBenchmark(benchmark.benchmarkId);
@@ -153,4 +161,5 @@ export async function resolveApplicableStigs(
     if (selection && familyKey) selectedPowerStigFamilies.add(familyKey);
     return selection ? [selection] : [];
   });
+  return [...osStigs, ...productStigs];
 }

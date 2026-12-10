@@ -26,6 +26,8 @@
  */
 
 import { Builder } from 'xml2js';
+import type { EvidenceFreshness } from '../services/evidenceFreshness';
+import { stableUuid } from './assessment';
 
 export interface CKLExportOptions {
   machineId: string;
@@ -37,6 +39,11 @@ export interface CKLExportOptions {
   stigName?: string;
   stigVersion?: string;
   stigRelease?: string;
+  benchmarks?: {
+    id: string; title: string; version: string; releaseInfo: string;
+    benchmarkDate: string | null; sourceHash: string | null; findings: CKLFinding[];
+    publisherProvenance?: unknown;
+  }[];
 }
 
 export interface CKLFinding {
@@ -46,6 +53,8 @@ export interface CKLFinding {
   title?: string;
   severity: string;     // high | medium | low
   status: string;       // open | not_a_finding | not_applicable | not_reviewed
+  originalStatus?: string;
+  freshness?: EvidenceFreshness;
   findingDetails?: string;
   comments?: string;
   severityOverride?: string;
@@ -79,22 +88,19 @@ function mapSeverity(severity: string): string {
 export function generateCKL(options: CKLExportOptions): string {
   const {
     machineName,
-    osType = 'Windows',
-    osVersion = 'Windows 10',
+    osType = '',
     hostFQDN = machineName,
     findings,
-    stigName = 'Microsoft Windows 10 Security Technical Implementation Guide',
-    stigVersion = 'Version 2',
-    stigRelease = 'Release 9',
+    stigName = 'Unqualified legacy assessment',
+    stigVersion = '',
+    stigRelease = '',
   } = options;
-
-  const now = new Date().toISOString().replace('T', ' ').replace('Z', '').slice(0, 19);
 
   // Build VULN elements. xml2js renders an array under a single key as
   // repeated sibling elements, so `VULN` must be an array of VULN bodies —
   // not an array of `{ VULN: ... }` wrappers spread into the parent object
   // (that would produce invalid numeric element names).
-  const vulns = findings.map((f) => ({
+  const buildVulns = (rows: CKLFinding[]) => rows.map((f) => ({
     STIG_DATA: [
       buildStigData('Vuln_Num',     f.vulnId),
       buildStigData('Severity',     mapSeverity(f.severity)),
@@ -136,24 +142,30 @@ export function generateCKL(options: CKLExportOptions): string {
         WEB_DB_INSTANCE: '',
       },
       STIGS: {
-        iSTIG: {
+        iSTIG: (options.benchmarks ?? [{
+          id: stigName, title: stigName, version: stigVersion, releaseInfo: stigRelease,
+          benchmarkDate: null, sourceHash: null, publisherProvenance: null, findings,
+        }]).map((benchmark) => ({
           STIG_INFO: {
             SI_DATA: [
-              buildSiData('version',      '2'),
+              buildSiData('version',      benchmark.version),
               buildSiData('classification', 'UNCLASSIFIED'),
               buildSiData('customname',   ''),
-              buildSiData('stigid',       stigName),
-              buildSiData('description',  `${stigName} ${stigVersion} ${stigRelease}`),
-              buildSiData('filename',     'U_MS_Windows-10_STIG_V2R9_Manual-xccdf.xml'),
-              buildSiData('releaseinfo',  `${stigVersion} ${stigRelease} Benchmark Date: ${now}`),
-              buildSiData('title',        stigName),
-              buildSiData('uuid',         generateUUID()),
+              buildSiData('stigid',       benchmark.id),
+              buildSiData('description',  `${benchmark.title} ${benchmark.version} ${benchmark.releaseInfo}`),
+              buildSiData('filename',     ''),
+              buildSiData('releaseinfo',  benchmark.releaseInfo),
+              buildSiData('title',        benchmark.title),
+              buildSiData('uuid',         stableUuid(`${options.machineId}:${benchmark.id}:${benchmark.version}:${benchmark.sourceHash}`)),
+              buildSiData('source-sha256', benchmark.sourceHash ?? ''),
+              buildSiData('publisher-provenance', JSON.stringify(benchmark.publisherProvenance ?? null)),
+              buildSiData('benchmark-date', String(benchmark.benchmarkDate ?? '')),
               buildSiData('notice',       'terms-of-use'),
-              buildSiData('source',       'STIG.DOD.MIL'),
+              buildSiData('source',       'STIG Tracker; see retained publisher provenance'),
             ],
           },
-          VULN: vulns,
-        },
+          VULN: buildVulns(benchmark.findings),
+        })),
       },
     },
   };
@@ -173,11 +185,4 @@ function buildStigData(attribute: string, data: string) {
 
 function buildSiData(name: string, data: string) {
   return { SID_NAME: name, SID_DATA: data };
-}
-
-function generateUUID(): string {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
-  });
 }

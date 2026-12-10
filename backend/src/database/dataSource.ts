@@ -7,6 +7,12 @@ import { ControlEntity } from '../models/Control';
 import { ControlMappingEntity } from '../models/ControlMapping';
 import { ScanEntity } from '../models/Scan';
 import { FindingEntity } from '../models/Finding';
+import { FindingHistoryEntity } from '../models/FindingHistory';
+import { PublisherManifestEntity } from '../models/PublisherManifest';
+import { ProductEntity } from '../models/Product';
+import { ExternalAssessmentImportEntity } from '../models/ExternalAssessmentImport';
+import { ExternalAssessmentInterchange1700000030000 } from './migrations/1700000030000-ExternalAssessmentInterchange';
+import { FindingHistory1700000026000 } from './migrations/1700000026000-FindingHistory';
 import { ChecklistEntity } from '../models/Checklist';
 import { ImportedChecklistEntity } from '../models/ImportedChecklist';
 import { ChecklistRuleEntity } from '../models/ChecklistRule';
@@ -36,6 +42,7 @@ import { PowerScheduleEntity } from '../models/PowerSchedule';
 import { EmassConfigEntity } from '../models/EmassConfig';
 import { StigReleaseCandidateEntity } from '../models/StigReleaseCandidate';
 import { StigAssessmentJobEntity } from '../models/StigAssessmentJob';
+import { ScapContentEntity } from '../models/ScapContent';
 import {
   GpoReleaseEntity, GpoJobEntity, GpoAgentEntity,
 } from '../models/GpoRelease';
@@ -66,6 +73,10 @@ export const AppDataSource = new DataSource({
     ControlMappingEntity,
     ScanEntity,
     FindingEntity,
+    FindingHistoryEntity,
+    PublisherManifestEntity,
+    ProductEntity,
+    ExternalAssessmentImportEntity,
     ChecklistEntity,
     ImportedChecklistEntity,
     ChecklistRuleEntity,
@@ -96,6 +107,7 @@ export const AppDataSource = new DataSource({
     EmassConfigEntity,
     StigReleaseCandidateEntity,
     StigAssessmentJobEntity,
+    ScapContentEntity,
     GpoReleaseEntity,
     GpoJobEntity,
     GpoAgentEntity,
@@ -196,13 +208,20 @@ async function needsSchemaBootstrap(): Promise<boolean> {
  *
  * So for an empty database we build the schema from entity metadata, which is
  * the chain's end state, and then record every migration as applied. The
- * data-carrying migrations are safe to skip: SeedRoleBindings backfills legacy
+ * Finding-history triggers are installed explicitly because entity metadata
+ * cannot describe them. Other data-carrying migrations are safe to skip:
+ * SeedRoleBindings backfills legacy
  * `users.roles` rows that cannot exist yet, and the singleton policy rows are
  * created on demand by their services.
  */
 async function bootstrapSchema(): Promise<void> {
   console.log('[db] no existing schema detected — creating it from entity metadata');
   await AppDataSource.synchronize();
+  const runner = AppDataSource.createQueryRunner();
+  try {
+    await new FindingHistory1700000026000().up(runner);
+    await ExternalAssessmentInterchange1700000030000.installReceiptGuards(runner);
+  } finally { await runner.release(); }
   await AppDataSource.runMigrations({ transaction: 'each', fake: true });
   console.log(`[db] schema created; recorded ${AppDataSource.migrations.length} migration(s) as applied`);
 }

@@ -26,6 +26,7 @@ export interface DefenderFinding {
   remediationDescription?: string;
   subscriptionId: string;
   defenderRuleId?: string; // e.g. MDFC-001
+  observedAt?: Date;
 }
 
 export class DefenderConnector extends BaseConnector {
@@ -65,6 +66,7 @@ export class DefenderConnector extends BaseConnector {
               remediationDescription: c.fixText,
               subscriptionId: m.subscriptionId,
               defenderRuleId: c.defenderRuleId,
+              observedAt: scannedAt,
             };
           }),
         );
@@ -94,6 +96,7 @@ export class DefenderConnector extends BaseConnector {
             description: meta?.description,
             remediationDescription: meta?.remediationDescription,
             subscriptionId: subId,
+            observedAt: new Date(),
           });
         }
 

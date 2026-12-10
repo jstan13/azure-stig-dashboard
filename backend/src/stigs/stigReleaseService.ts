@@ -11,6 +11,9 @@ import { downloadStigZip } from './xccdfDownloader';
 import { importCatalogEntry, ImportResult } from './stigImporter';
 import { parseXccdf, ParsedControl } from './xccdfParser';
 import { compareStigVersions, isCompatibleBenchmarkIdentity, stigProductKey, validateRelease } from './releaseValidation';
+import {
+  loadVerifiedPublisherArtifact, persistPublisherManifest, provenanceSummary, verifyConfiguredPublisherArtifact,
+} from './publisherProvenance';
 
 export interface StagedReleaseResult {
   benchmarkId: string;
@@ -111,7 +114,7 @@ export async function stageAvailableReleases(
       candidate = await candidateRepo.findOne({
         where: { benchmarkId: benchmark.id, version: availableVersion },
       });
-      if (!candidate || candidate.status === 'failed') {
+      if (!candidate || candidate.status === 'failed' || !candidate.publisherProvenance) {
         candidate = await candidateRepo.save(candidateRepo.create({
           ...candidate,
           benchmarkId: benchmark.id,
@@ -121,6 +124,7 @@ export async function stageAvailableReleases(
           filename: entry.filename,
           sourceHash: candidate?.sourceHash || '',
           validatedBenchmarkId: null,
+          publisherProvenance: null,
           status: 'failed',
           errorMessage: 'Package validation has not completed',
         }));
@@ -130,6 +134,11 @@ export async function stageAvailableReleases(
         if (!isCompatibleBenchmarkIdentity(benchmark, parsed)) {
           throw new Error(`Benchmark mismatch: expected ${benchmark.benchmarkId}, received ${parsed.benchmarkId}`);
         }
+        const proof = await verifyConfiguredPublisherArtifact({
+          sourceUrl: entry.downloadUrl, sha256: download.sha256, kind: 'stig-archive',
+          benchmarkId: parsed.benchmarkId, version: parsed.version,
+        }, download.publisherProvenance?.envelope);
+        await persistPublisherManifest(dataSource, proof);
         const activeVersion = await versionRepo.findOne({
           where: { benchmarkId: benchmark.id, version: installedVersion, status: 'active' },
         });
@@ -146,6 +155,7 @@ export async function stageAvailableReleases(
           downloadUrl: entry.downloadUrl,
           filename: download.filename,
           sourceHash: download.sha256,
+          publisherProvenance: provenanceSummary(proof),
           validatedBenchmarkId: parsed.benchmarkId,
           status: 'ready',
           addedRules: diff.added.length,
@@ -159,6 +169,11 @@ export async function stageAvailableReleases(
           errorMessage: null,
         });
         candidate = await candidateRepo.save(candidate);
+      } else {
+        await loadVerifiedPublisherArtifact(dataSource, candidate.publisherProvenance, {
+          sourceUrl: candidate.downloadUrl, sha256: candidate.sourceHash, kind: 'stig-archive',
+          benchmarkId: candidate.validatedBenchmarkId || benchmark.benchmarkId, version: candidate.version,
+        });
       }
 
       results.push({
@@ -229,6 +244,17 @@ export async function applyReleaseCandidate(
     });
     if (!benchmark) throw new Error('The staged benchmark no longer exists');
     const validatedBenchmarkId = candidate.validatedBenchmarkId || benchmark.benchmarkId;
+    try {
+      await loadVerifiedPublisherArtifact(dataSource, candidate.publisherProvenance, {
+        sourceUrl: candidate.downloadUrl, sha256: candidate.sourceHash, kind: 'stig-archive',
+        benchmarkId: validatedBenchmarkId, version: candidate.version,
+      });
+    } catch (error) {
+      candidate.status = 'failed';
+      candidate.errorMessage = error instanceof Error ? error.message : String(error);
+      await repo.save(candidate);
+      throw error;
+    }
     if (!benchmark.active) {
       if (!['importing', 'failed'].includes(candidate.status)) throw new Error('The staged benchmark is no longer active');
       const replacement = await dataSource.getRepository(StigBenchmarkEntity).findOne({

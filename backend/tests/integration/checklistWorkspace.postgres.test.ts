@@ -8,6 +8,7 @@ import { unzipSync, strFromU8 } from 'fflate';
 import * as databaseModule from '../../src/database/dataSource';
 import { AppDataSource } from '../../src/database/dataSource';
 import { ImportedChecklists1700000023000 } from '../../src/database/migrations/1700000023000-ImportedChecklists';
+import { ChecklistLifecycle1700000024000 } from '../../src/database/migrations/1700000024000-ChecklistLifecycle';
 import { ImportedChecklistEntity } from '../../src/models/ImportedChecklist';
 import { ChecklistRuleEntity } from '../../src/models/ChecklistRule';
 import { ChecklistBatchEntity } from '../../src/models/ChecklistBatch';
@@ -17,6 +18,14 @@ import { FindingEntity } from '../../src/models/Finding';
 import { ManualAnswerEntity } from '../../src/models/ManualAnswer';
 import { MachineEntity } from '../../src/models/Machine';
 import { ControlEntity } from '../../src/models/Control';
+import { CollectionAssetEntity } from '../../src/models/CollectionAsset';
+import { AssetPoolEntity } from '../../src/models/AssetPool';
+import { AssetPoolMemberEntity } from '../../src/models/AssetPoolMember';
+import { StigBenchmarkEntity } from '../../src/models/StigBenchmark';
+import { StigVersionEntity } from '../../src/models/StigVersion';
+import { checklistFilters, filterChecklists, listChecklistInventory, linkChecklistInventory } from '../../src/checklists/inventory';
+import { changeChecklistLifecycle, checklistRetentionPolicy, previewChecklistRetention, runChecklistRetention } from '../../src/checklists/retention';
+import { GcAssignmentReport, syncGcReportToDb } from '../../src/scanning/guestConfigDeployer';
 import { upsertAndApplyManualAnswer, reapplyAllForMachine } from '../../src/services/manualAnswers';
 import {
   ChecklistActor, ChecklistAssessment, ChecklistCommit, previewChecklistImport, importChecklists,
@@ -45,6 +54,16 @@ describePostgres('CKLB workspace with real PostgreSQL repositories and routes', 
   let schema: string;
   let restore: (() => void) | undefined;
   let connection: DataSource;
+  const day = 86400000;
+  const enabledRetention = checklistRetentionPolicy({ CHECKLIST_RETENTION_ENABLED: 'true' });
+  async function machine(name: string, osType = 'Windows', tags: Record<string, string> = {}) {
+    const repo = AppDataSource.getRepository(MachineEntity);
+    const subscriptionId = randomUUID();
+    return repo.save(repo.create({
+      name, osType, tags, subscriptionId, resourceGroupName: 'synthetic-rg',
+      resourceId: `/subscriptions/${subscriptionId}/resourceGroups/synthetic-rg/providers/Microsoft.Compute/virtualMachines/${name}`,
+    }));
+  }
 
   const makeInput = (ids: string[]): ChecklistAssessment => ({
     ruleIds: ids, status: 'not_a_finding', comments: { mode: 'keep' },
@@ -110,7 +129,7 @@ describePostgres('CKLB workspace with real PostgreSQL repositories and routes', 
     connection = new DataSource({
       ...originalOptions, type: 'postgres', url: databaseUrl, database: 'stig_checklist_validation',
       host: undefined, port: undefined, username: undefined, password: undefined, schema, ssl: false,
-      logging: false, synchronize: false, migrations: [ImportedChecklists1700000023000],
+      logging: false, synchronize: false, migrations: [ImportedChecklists1700000023000, ChecklistLifecycle1700000024000],
       extra: { max: 5, options: `-c search_path=${schema},public` },
     });
     restore = jest.replaceProperty(databaseModule, 'AppDataSource', connection).restore;
@@ -138,14 +157,16 @@ describePostgres('CKLB workspace with real PostgreSQL repositories and routes', 
   it('runs the real migration without losing existing collection boundaries', async () => {
     await AppDataSource.runMigrations({ fake: true });
     await AppDataSource.undoLastMigration();
+    await AppDataSource.undoLastMigration();
     expect(await AppDataSource.getRepository(CollectionEntity).count()).toBe(2);
-    expect(await AppDataSource.runMigrations()).toHaveLength(1);
+    expect(await AppDataSource.runMigrations()).toHaveLength(2);
     expect(await AppDataSource.runMigrations()).toHaveLength(0);
     const runner = AppDataSource.createQueryRunner();
     try {
       expect((await runner.getTable('imported_checklists'))?.columns.find((column) => column.name === 'originalText')?.type).toBe('text');
       expect((await runner.getTable('checklist_rules'))?.indices.some((index) => index.name === 'idx_checklist_rule_identity')).toBe(true);
       expect((await runner.getTable('checklist_batches'))?.columns.find((column) => column.name === 'changes')?.type).toBe('jsonb');
+      expect((await runner.getTable('imported_checklists'))?.columns.find((column) => column.name === 'lastActivityAt')?.type).toBe('timestamp with time zone');
     } finally { await runner.release(); }
   });
 
@@ -165,6 +186,23 @@ describePostgres('CKLB workspace with real PostgreSQL repositories and routes', 
     expect((await previewChecklistImport(AppDataSource, actor, input)).files.every((file) => file.outcome === 'duplicate')).toBe(true);
     const exported = await exportChecklists(AppDataSource, actor, [result.files[0].checklistId], false);
     expect(exported.content.toString('utf8')).toBe(content);
+  });
+
+  it('backfills existing activity from the latest import, assessment, batch or undo without changing source content', async () => {
+    const { targets, result, files } = await load(1);
+    const applied = await applyChecklistAssessment(AppDataSource, actor, await commit([targets[0].id]));
+    const undoAt = new Date('2029-01-04T00:00:00Z');
+    await AppDataSource.getRepository(ImportedChecklistEntity).update(result.files[0].checklistId, { importedAt: new Date('2029-01-01T00:00:00Z') });
+    await AppDataSource.getRepository(ChecklistRuleEntity).update(targets[0].id, { assessedAt: new Date('2029-01-02T00:00:00Z') });
+    await AppDataSource.getRepository(ChecklistBatchEntity).update(applied.batch.id, {
+      createdAt: new Date('2029-01-03T00:00:00Z'), undoneAt: undoAt,
+    });
+    await AppDataSource.runMigrations({ fake: true });
+    await AppDataSource.undoLastMigration();
+    expect(await AppDataSource.runMigrations()).toHaveLength(1);
+    const doc = await AppDataSource.getRepository(ImportedChecklistEntity).createQueryBuilder('doc')
+      .addSelect('doc.originalText').where('doc.id = :id', { id: result.files[0].checklistId }).getOneOrFail();
+    expect(doc).toMatchObject({ lastActivityAt: undoAt, machineId: null, archivedAt: null, legalHold: false, originalText: files[0].content });
   });
 
   it('changes exactly 20 out of 30 hosts while preserving other rules, sources and future imports', async () => {
@@ -414,6 +452,185 @@ describePostgres('CKLB workspace with real PostgreSQL repositories and routes', 
     const response = await request(app()).get('/api/checklists');
     expect(response.status).toBe(503);
     expect(response.body.error).toBe('DATABASE_REQUIRED');
+  });
+
+  it('only links explicitly confirmed, visible Azure/Arc inventory without changing sources or assessments', async () => {
+    const { targets, result, files } = await load(1);
+    const id = result.files[0].checklistId;
+    const visible = await machine('host-0');
+    visible.resourceId = visible.resourceId.replace('Microsoft.Compute/virtualMachines', 'microsoft.hybridcompute/MACHINES');
+    await AppDataSource.getRepository(MachineEntity).save(visible);
+    const hidden = await machine('host-0');
+    await AppDataSource.getRepository(CollectionAssetEntity).save({ collectionId: boundaryA, machineId: visible.id });
+    await AppDataSource.getRepository(CollectionAssetEntity).save({ collectionId: boundaryB, machineId: hidden.id });
+    const scoped: ChecklistActor = { ...actor, roles: { global: new Set(), byCollection: new Map([[boundaryA, new Set(['operator'])]]) } };
+    const input = await commit([targets[0].id]);
+    const beforeMachines = await AppDataSource.getRepository(MachineEntity).find();
+    expect((await AppDataSource.getRepository(ImportedChecklistEntity).findOneByOrFail({ id })).machineId).toBeNull();
+    expect((await listChecklistInventory(AppDataSource, scoped, '', id)).data.map((item) => item.id)).toEqual([visible.id]);
+    await expect(linkChecklistInventory(AppDataSource, scoped, id, { machineId: hidden.id, revision: 0, confirmed: true }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect((await request(app()).patch(`/api/checklists/${id}/inventory-link`).send({ machineId: visible.id, revision: 0 })).status).toBe(400);
+    const linked = await linkChecklistInventory(AppDataSource, scoped, id, { machineId: visible.id, revision: 0, confirmed: true });
+    expect(linked).toMatchObject({ machineId: visible.id, revision: 1, linkedBy: scoped.id });
+    await expect(applyChecklistAssessment(AppDataSource, actor, input)).rejects.toMatchObject({ code: 'STALE_PREVIEW' });
+    expect((await exportChecklists(AppDataSource, actor, [id], false)).content.toString()).toBe(files[0].content);
+    expect(await AppDataSource.getRepository(MachineEntity).find()).toEqual(beforeMachines);
+    expect(await AppDataSource.getRepository(FindingEntity).count()).toBe(0);
+    expect(await AppDataSource.getRepository(ManualAnswerEntity).count()).toBe(0);
+    await linkChecklistInventory(AppDataSource, scoped, id, { machineId: null, revision: 1, confirmed: true });
+    expect((await AppDataSource.getRepository(ImportedChecklistEntity).findOneByOrFail({ id })).machineId).toBeNull();
+  });
+
+  it('uses the same confirmed inventory, nested pool, OS, application and lifecycle filters for every comparison endpoint', async () => {
+    const { targets } = await load(3);
+    const windows = await machine('windows', 'Windows', { role: 'dc' });
+    const linux = await machine('linux', 'Linux');
+    await linkChecklistInventory(AppDataSource, actor, targets[0].checklistId, { machineId: windows.id, revision: 0, confirmed: true });
+    await linkChecklistInventory(AppDataSource, actor, targets[1].checklistId, { machineId: linux.id, revision: 0, confirmed: true });
+    const pools = AppDataSource.getRepository(AssetPoolEntity);
+    const root = await pools.save(pools.create({ name: 'Root', status: 'active' }));
+    const child = await pools.save(pools.create({ name: 'Tagged DCs', parentId: root.id, selectionMode: 'tag', tagRule: { role: 'dc' }, status: 'active' }));
+    await AppDataSource.getRepository(AssetPoolMemberEntity).save({ poolId: root.id, machineId: linux.id });
+    const filters = { poolId: root.id, os: 'windows', application: 'Synthetic', linkState: 'linked' };
+    const http = app();
+    const library = await request(http).get('/api/checklists').query(filters);
+    expect(library.status).toBe(200);
+    expect(library.body.data.map((doc: ImportedChecklistEntity) => doc.id)).toEqual([targets[0].checklistId]);
+    const groups = await request(http).get('/api/checklists/groups').query(filters);
+    expect(groups.body.data.every((group: { checklists: number }) => group.checklists === 1)).toBe(true);
+    const rules = await request(http).get('/api/checklists/rules').query({ ...filters, benchmarkKey: targets[0].benchmarkKey });
+    expect(rules.body.data.every((rule: { instances: number }) => rule.instances === 1)).toBe(true);
+    const compared = await request(http).get('/api/checklists/targets').query({ ...filters, ruleKey: targets[0].ruleKey });
+    expect(compared.body.total).toBe(1);
+    const unlinked = await request(http).get('/api/checklists').query({ linkState: 'unlinked' });
+    expect(unlinked.body.data.map((doc: ImportedChecklistEntity) => doc.id)).toEqual([targets[2].checklistId]);
+    const explicit = await request(http).get('/api/checklists').query({ poolId: root.id, machineId: linux.id });
+    expect(explicit.body.total).toBe(1);
+    const scoped: ChecklistActor = { ...actor, roles: { global: new Set(), byCollection: new Map([[boundaryA, new Set(['operator'])]]) } };
+    const query = AppDataSource.getRepository(ImportedChecklistEntity).createQueryBuilder('checklist');
+    await filterChecklists(AppDataSource, scoped, query, checklistFilters.parse({ machineId: windows.id }));
+    expect(await query.getCount()).toBe(0);
+    await AppDataSource.getRepository(CollectionEntity).update(boundaryA, { selectionMode: 'tag', tagRule: { role: 'dc' } });
+    const tagQuery = AppDataSource.getRepository(ImportedChecklistEntity).createQueryBuilder('checklist');
+    await filterChecklists(AppDataSource, scoped, tagQuery, checklistFilters.parse({ machineId: windows.id }));
+    expect(await tagQuery.getCount()).toBe(1);
+    await pools.update(child.id, { status: 'archived' });
+    expect((await request(http).get('/api/checklists').query(filters)).body.total).toBe(0);
+    expect((await request(http).get('/api/checklists').query({ application: 'Uninstalled product' })).body.total).toBe(0);
+  });
+
+  it('archives at 365 days only when opted in, blocks assessment/undo while archived, and restores a fresh inactivity window', async () => {
+    const { targets } = await load(3);
+    const repo = AppDataSource.getRepository(ImportedChecklistEntity);
+    const now = new Date('2030-01-01T00:00:00Z');
+    const batch = await applyChecklistAssessment(AppDataSource, actor, await commit([targets[0].id]));
+    await repo.update(targets[0].checklistId, { lastActivityAt: new Date(now.getTime() - 365 * day) });
+    await repo.update(targets[1].checklistId, { lastActivityAt: new Date(now.getTime() - 365 * day + 1) });
+    await repo.update(targets[2].checklistId, { lastActivityAt: new Date(now.getTime() - 366 * day), legalHold: true, holdReason: 'Synthetic hold' });
+    const before = await snapshot();
+    expect(await runChecklistRetention(AppDataSource, now, checklistRetentionPolicy({}))).toEqual({ archived: 0, purged: 0 });
+    expect(await snapshot()).toEqual(before);
+    expect(await runChecklistRetention(AppDataSource, now, enabledRetention)).toEqual({ archived: 1, purged: 0 });
+    expect((await request(app()).get('/api/checklists')).body.total).toBe(2);
+    expect((await request(app()).get('/api/checklists').query({ lifecycle: 'archived' })).body.total).toBe(1);
+    await expect(previewChecklistAssessment(AppDataSource, actor, makeInput([targets[0].id]))).rejects.toMatchObject({ code: 'CHECKLIST_ARCHIVED' });
+    await expect(undoChecklistAssessment(AppDataSource, actor, batch.batch.id)).rejects.toMatchObject({ code: 'CHECKLIST_ARCHIVED' });
+    await expect(exportChecklists(AppDataSource, actor, [targets[0].checklistId], false)).resolves.toHaveProperty('content');
+    const archived = await repo.findOneByOrFail({ id: targets[0].checklistId });
+    const restored = await changeChecklistLifecycle(AppDataSource, actor, archived.id, {
+      action: 'restore', revision: archived.revision, reason: 'Resume assessment', confirmed: true,
+    }, now);
+    expect(restored.archivedAt).toBeNull();
+    expect(restored.lastActivityAt).toEqual(now);
+    expect((await runChecklistRetention(AppDataSource, new Date(now.getTime() + 364 * day), enabledRetention)).archived).toBe(1);
+    expect((await repo.findOneByOrFail({ id: restored.id })).archivedAt).toBeNull();
+    await expect(changeChecklistLifecycle(AppDataSource, { ...actor, roles: { global: new Set(['operator']), byCollection: new Map() } },
+      restored.id, { action: 'hold', enabled: true, revision: restored.revision, reason: 'Hold', confirmed: true })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const held = await repo.findOneByOrFail({ id: targets[2].checklistId });
+    await expect(changeChecklistLifecycle(AppDataSource, actor, held.id, {
+      action: 'archive', revision: held.revision, reason: 'Do not archive held data', confirmed: true,
+    }, now)).rejects.toMatchObject({ code: 'LEGAL_HOLD' });
+  });
+
+  it('purges source/rule content only after 30 archived days, preserves held data and audit evidence, and rolls back on audit failure', async () => {
+    const { targets } = await load(2);
+    const repo = AppDataSource.getRepository(ImportedChecklistEntity);
+    const now = new Date('2030-01-01T00:00:00Z');
+    const applied = await applyChecklistAssessment(AppDataSource, actor, await commit([targets[0].id]));
+    for (const target of targets) await repo.update(target.checklistId, { lastActivityAt: new Date(now.getTime() - 365 * day) });
+    expect((await runChecklistRetention(AppDataSource, now, enabledRetention)).archived).toBe(2);
+    const held = await repo.findOneByOrFail({ id: targets[1].checklistId });
+    await changeChecklistLifecycle(AppDataSource, actor, held.id, { action: 'hold', enabled: true, reason: 'Preserve for audit', confirmed: true, revision: held.revision }, now);
+    expect(await runChecklistRetention(AppDataSource, new Date(now.getTime() + 30 * day - 1), enabledRetention)).toEqual({ archived: 0, purged: 0 });
+    await admin.query(`CREATE FUNCTION "${schema}".reject_retention_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.action = 'checklist.retention.purged' THEN RAISE EXCEPTION 'Synthetic retention audit failure'; END IF; RETURN NEW; END $$`);
+    await admin.query(`CREATE TRIGGER reject_retention_audit BEFORE INSERT ON "${schema}".audit_logs FOR EACH ROW EXECUTE FUNCTION "${schema}".reject_retention_audit()`);
+    const before = await snapshot();
+    const due = new Date(now.getTime() + 30 * day);
+    await expect(runChecklistRetention(AppDataSource, due, enabledRetention)).rejects.toThrow('Synthetic retention audit failure');
+    expect(await snapshot()).toEqual(before);
+    await admin.query(`DROP TRIGGER reject_retention_audit ON "${schema}".audit_logs`);
+    const passes = await Promise.all([runChecklistRetention(AppDataSource, due, enabledRetention), runChecklistRetention(AppDataSource, due, enabledRetention)]);
+    expect(passes.reduce((total, pass) => total + pass.purged, 0)).toBe(1);
+    expect(await repo.findOneBy({ id: targets[0].checklistId })).toBeNull();
+    expect(await AppDataSource.getRepository(ChecklistRuleEntity).countBy({ checklistId: targets[0].checklistId })).toBe(0);
+    expect(await repo.findOneByOrFail({ id: held.id })).toMatchObject({ legalHold: true, archivedAt: now });
+    expect(await AppDataSource.getRepository(ChecklistBatchEntity).findOneBy({ id: applied.batch.id })).not.toBeNull();
+    const history = await request(app()).get('/api/checklists/batches');
+    expect(history.body.data[0]).toMatchObject({ id: applied.batch.id, canUndo: false, purgedChecklistIds: [targets[0].checklistId] });
+    await expect(exportChecklists(AppDataSource, actor, [targets[0].checklistId], false)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await previewChecklistRetention(AppDataSource, due, enabledRetention)).toMatchObject({ archiveCandidates: 0, purgeCandidates: 0, held: 1 });
+    expect(await AppDataSource.getRepository(AuditLogEntity).countBy({ action: 'checklist.retention.purged' })).toBe(1);
+  });
+
+  it('aggregates all GC resources per exact release/rule and protects newer, manual and higher-fidelity results', async () => {
+    const host = await machine('gc-test');
+    const benchmarkRepo = AppDataSource.getRepository(StigBenchmarkEntity);
+    const benchmark = await benchmarkRepo.save(benchmarkRepo.create({ benchmarkId: 'Synthetic_GC', title: 'Synthetic GC' }));
+    const versionRepo = AppDataSource.getRepository(StigVersionEntity);
+    const version = await versionRepo.save(versionRepo.create({ benchmarkId: benchmark.id, version: 'V1R1', sourceHash: 'a'.repeat(64), status: 'active' }));
+    const other = await versionRepo.save(versionRepo.create({ benchmarkId: benchmark.id, version: 'V1R2', status: 'active' }));
+    const controls = AppDataSource.getRepository(ControlEntity);
+    for (const [index, release] of [[1, version], [2, version], [3, version], [4, version], [5, version], [1, other]] as const) {
+      await controls.save(controls.create({
+        id: `${release.version}|V-${index}`, stigVersionId: release.id, vulnId: `V-${index}`,
+        stigId: `SYNTHETIC-${index}`, ruleId: `SV-${index}r1_rule`, ccis: ['CCI-000130'],
+      }));
+    }
+    const findings = AppDataSource.getRepository(FindingEntity);
+    await findings.save(findings.create({ machineId: host.id, controlId: 'V1R1|V-3', status: 'not_applicable', sourceType: 'manual' }));
+    await findings.save(findings.create({ machineId: host.id, controlId: 'V1R1|V-4', status: 'not_a_finding', sourceType: 'powerstig' }));
+    const report: GcAssignmentReport = {
+      reportId: 'synthetic-report', complianceStatus: 'NonCompliant', startTime: new Date('2029-01-01'), endTime: new Date('2029-01-02'),
+      resources: [
+        { resourceId: '[Registry]V-1/a', complianceStatus: 'Compliant', reasons: [] },
+        { resourceId: '[Registry]V-1/b', complianceStatus: 'NonCompliant', reasons: ['Wrong value'] },
+        { resourceId: '[Registry]V-2/a', complianceStatus: 'Compliant', reasons: [] },
+        { resourceId: '[Registry]V-2/b', complianceStatus: 'Unknown', reasons: [] },
+        { resourceId: '[Registry]V-3', complianceStatus: 'NonCompliant', reasons: [] },
+        { resourceId: '[Registry]V-4', complianceStatus: 'NonCompliant', reasons: [] },
+        { resourceId: '[Registry]V-1/V-2', complianceStatus: 'Compliant', reasons: [] },
+        { resourceId: '[Registry]V-5', complianceStatus: 'Compliant', reasons: [] },
+        { resourceId: '[Registry]V-5/V-6', complianceStatus: 'Compliant', reasons: [] },
+      ],
+    };
+    expect(await syncGcReportToDb(report, host.id, version.id, AppDataSource)).toEqual({ updated: 3, skipped: 4 });
+    expect(await findings.findOneByOrFail({ controlId: 'V1R1|V-1' })).toMatchObject({
+      status: 'open', reviewedAt: report.endTime, comments: 'Wrong value',
+      evidence: { reportId: report.reportId, resources: expect.any(Array) },
+      mappingChain: { stigBenchmarkId: 'Synthetic_GC', stigBenchmarkVersion: 'V1R1', cciRefs: ['CCI-000130'], nistControls: ['AU-3'] },
+    });
+    expect(await findings.findOneByOrFail({ controlId: 'V1R1|V-2' })).toMatchObject({ status: 'not_reviewed' });
+    expect(await findings.findOneByOrFail({ controlId: 'V1R1|V-5' })).toMatchObject({
+      status: 'not_reviewed', evidence: { ambiguousResources: [{ resourceId: '[Registry]V-5/V-6' }] },
+    });
+    expect(await findings.findOneByOrFail({ controlId: 'V1R1|V-3' })).toMatchObject({ status: 'not_applicable', sourceType: 'manual' });
+    expect(await findings.findOneByOrFail({ controlId: 'V1R1|V-4' })).toMatchObject({ status: 'not_a_finding', sourceType: 'powerstig' });
+    expect(await findings.findOneBy({ controlId: 'V1R2|V-1' })).toBeNull();
+    const before = await findings.find({ order: { id: 'ASC' } });
+    expect((await syncGcReportToDb({ ...report, endTime: new Date('2029-01-01T12:00:00Z') }, host.id, version.id, AppDataSource)).updated).toBe(0);
+    expect(await findings.find({ order: { id: 'ASC' } })).toEqual(before);
   });
 
   it('measures 100 checklists with 500 rules each without truncating import, commit or export', async () => {

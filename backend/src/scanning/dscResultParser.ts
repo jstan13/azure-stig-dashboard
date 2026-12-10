@@ -33,6 +33,7 @@
 
 import { DataSource } from 'typeorm';
 import { gunzipSync } from 'zlib';
+import { z } from 'zod';
 import { PowerStigResultEntity } from '../models/PowerStigResult';
 import { FindingEntity } from '../models/Finding';
 import { ControlEntity } from '../models/Control';
@@ -43,6 +44,8 @@ import { logger } from '../utils/logger';
 
 /** Raw JSON shape output by the PowerSTIG audit script */
 export interface RawAuditOutput {
+  MachineId?: string;
+  RunId?: string;
   Machine: string;
   StigId: string;
   Version: string;
@@ -56,6 +59,28 @@ export interface RawRuleResult {
   Result: 'Pass' | 'Fail' | 'Error' | 'NotApplicable' | 'Skipped';
   Reason: string;
   Properties: Record<string, unknown>;
+}
+
+export const MAX_POWERSTIG_RESULT_BYTES = 16 * 1024 * 1024;
+const auditOutputSchema: z.ZodType<RawAuditOutput> = z.object({
+  MachineId: z.string().min(1).optional(),
+  RunId: z.string().min(1).optional(),
+  Machine: z.string().min(1).max(255),
+  StigId: z.string().min(1).max(255),
+  Version: z.string().min(1).max(64),
+  CheckedAt: z.iso.datetime({ offset: true }),
+  Results: z.array(z.object({
+    RuleId: z.string().regex(/^[A-Za-z0-9._-]{1,256}$/),
+    CheckType: z.string().min(1).max(255),
+    Result: z.enum(['Pass', 'Fail', 'Error', 'NotApplicable', 'Skipped']),
+    Reason: z.string(),
+    Properties: z.record(z.string(), z.unknown()),
+  })).max(100000),
+});
+
+function decodeAuditJson(json: string): RawAuditOutput | null {
+  const result = auditOutputSchema.safeParse(JSON.parse(json));
+  return result.success ? result.data : null;
 }
 
 export interface ParseStigResultOptions {
@@ -186,7 +211,7 @@ export async function parseStigResults(
       existingFinding.status     = newStatus;
       existingFinding.comments   = raw.Reason || existingFinding.comments;
       existingFinding.sourceType = 'powerstig';
-      existingFinding.reviewedAt = new Date();
+      existingFinding.reviewedAt = checkedAt;
 
       await findingRepo.save(existingFinding);
       if (previousStatus !== existingFinding.status) {
@@ -201,7 +226,7 @@ export async function parseStigResults(
         severity:     resolvedControl.severity,
         sourceType:   'powerstig',
         comments:     raw.Reason || null,
-        reviewedAt:   new Date(),
+        reviewedAt:   checkedAt,
         dueDate:      computeDueDate(resolvedControl.severity, newStatus),
       } as any);
 
@@ -222,12 +247,14 @@ export async function parseStigResults(
  * contain PowerShell progress / informational output before the JSON.
  */
 export function extractJson(text: string): RawAuditOutput | null {
-  if (!text) return null;
+  if (!text || Buffer.byteLength(text) > MAX_POWERSTIG_RESULT_BYTES) return null;
 
   const compressed = text.match(/STIG_GZIP_BASE64:([A-Za-z0-9+/=]+)/)?.[1];
   if (compressed) {
     try {
-      return JSON.parse(gunzipSync(Buffer.from(compressed, 'base64')).toString('utf-8')) as RawAuditOutput;
+      return decodeAuditJson(gunzipSync(Buffer.from(compressed, 'base64'), {
+        maxOutputLength: MAX_POWERSTIG_RESULT_BYTES,
+      }).toString('utf-8'));
     } catch {
       return null;
     }
@@ -239,7 +266,7 @@ export function extractJson(text: string): RawAuditOutput | null {
   if (start === -1 || end === -1) return null;
 
   try {
-    return JSON.parse(text.slice(start, end + 1)) as RawAuditOutput;
+    return decodeAuditJson(text.slice(start, end + 1));
   } catch {
     // Try line-by-line — sometimes multi-line JSON is split
     const lines = text.split('\n');
@@ -247,7 +274,7 @@ export function extractJson(text: string): RawAuditOutput | null {
       const trimmed = line.trim();
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
         try {
-          return JSON.parse(trimmed) as RawAuditOutput;
+          return decodeAuditJson(trimmed);
         } catch {
           continue;
         }

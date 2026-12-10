@@ -1,13 +1,14 @@
 import {
   floorAverage, percentFloor, summariseCompliance, truncateScore, ScoredFinding,
 } from '../services/complianceScore';
+import { evidenceFreshnessOf } from '../services/evidenceFreshness';
 
 const finding = (
   scopeKey: string,
   status: string,
   sourceType = 'powerstig',
   extra: Partial<ScoredFinding> = {},
-): ScoredFinding => ({ scopeKey, status, sourceType, ...extra });
+): ScoredFinding => ({ scopeKey, status, sourceType, reviewedAt: new Date(), ...extra });
 
 const keys = (...ids: string[]) => new Set(ids);
 
@@ -130,13 +131,16 @@ describe('summariseCompliance', () => {
     expect(result.bySource).toEqual({ 'azure-policy': 1, powerstig: 1 });
   });
 
-  it('prefers the newer result when version and source tie', () => {
+  it('prefers the newer observation when version and source tie, not a recently modified old result', () => {
+    const now = new Date();
     const result = summariseCompliance([
-      finding('a', 'open', 'powerstig', { updatedAt: '2026-01-01T00:00:00Z' }),
-      finding('a', 'not_a_finding', 'powerstig', { updatedAt: '2026-02-01T00:00:00Z' }),
+      finding('a', 'open', 'powerstig', { reviewedAt: now, updatedAt: new Date(0) }),
+      finding('a', 'not_a_finding', 'powerstig', {
+        reviewedAt: new Date(now.getTime() - 1000), updatedAt: now,
+      }),
     ], keys('a'));
-    expect(result.notAFinding).toBe(1);
-    expect(result.open).toBe(0);
+    expect(result.notAFinding).toBe(0);
+    expect(result.open).toBe(1);
   });
 
   it('groups evidence by how trustworthy the source is', () => {
@@ -178,5 +182,77 @@ describe('summariseCompliance', () => {
     const findings = ids.map((id, i) => finding(id, i === 0 ? 'open' : 'not_a_finding'));
     const result = summariseCompliance(findings, new Set(ids));
     expect(result.score).toBe(99.9);
+  });
+
+  it('expires automated passes exactly at 90 days without modifying their stored verdict', () => {
+    const now = new Date('2026-07-01T00:00:00Z');
+    const cutoff = now.getTime() - 90 * 86_400_000;
+    const pass = finding('a', 'not_a_finding', 'powerstig', { reviewedAt: new Date(cutoff) });
+    expect(summariseCompliance([
+      { ...pass, reviewedAt: new Date(cutoff + 1) },
+    ], keys('a'), now)).toMatchObject({ score: 100, staleEvidence: 0 });
+    expect(summariseCompliance([pass], keys('a'), now)).toMatchObject({
+      score: 0, notReviewed: 1, staleEvidence: 1, undatedEvidence: 0, evidenceMaxAgeDays: 90,
+    });
+    expect(pass.status).toBe('not_a_finding');
+  });
+
+  it('does not let stale N/A exclusions inflate the denominator and retains stale failures', () => {
+    const now = new Date('2026-07-01T00:00:00Z');
+    const reviewedAt = new Date(now.getTime() - 91 * 86_400_000);
+    const result = summariseCompliance([
+      finding('a', 'not_a_finding', 'powerstig', { reviewedAt: now }),
+      finding('b', 'not_applicable', 'openscap', { reviewedAt }),
+      finding('c', 'open', 'guest-configuration', { reviewedAt }),
+    ], keys('a', 'b', 'c'), now);
+    expect(result).toMatchObject({
+      score: 33.3, scoredRules: 3, notApplicable: 0, notReviewed: 1,
+      open: 1, notAFinding: 1, staleEvidence: 2, notEvaluated: 0,
+    });
+  });
+
+  it('fails closed for missing, invalid and future dates even if database metadata was just updated', () => {
+    const now = new Date('2026-07-01T00:00:00Z');
+    for (const reviewedAt of [null, 'not-a-date', '2027-01-01T00:00:00Z', '2026-06-31T00:00:00Z', '07/01/2026']) {
+      expect(summariseCompliance([
+        finding('a', 'not_a_finding', 'defender', { reviewedAt, updatedAt: now }),
+      ], keys('a'), now)).toMatchObject({
+        score: 0, notReviewed: 1, staleEvidence: 1, undatedEvidence: 1,
+      });
+    }
+  });
+
+  it('uses the original Azure Policy evaluation time for legacy evidence, not collection or mapping time', () => {
+    const now = new Date('2026-07-01T00:00:00Z');
+    const policy = finding('a', 'not_a_finding', 'azure-policy', {
+      reviewedAt: null, updatedAt: now,
+      evidence: { evaluatedAt: '2026-01-01T00:00:00Z', mappedAt: now.toISOString() },
+    });
+    expect(summariseCompliance([policy], keys('a'), now)).toMatchObject({ score: 0, staleEvidence: 1 });
+    expect(summariseCompliance([{
+      ...policy, evidence: { evaluatedAt: now.toISOString() },
+    }], keys('a'), now)).toMatchObject({ score: 100, staleEvidence: 0 });
+  });
+
+  it('shows human decision age without expiring manual or STIG Manager decisions', () => {
+    const now = new Date('2026-07-01T00:00:00Z');
+    const manual = finding('a', 'not_a_finding', 'manual', { reviewedAt: '2024-01-01T00:00:00Z' });
+    const imported = finding('b', 'not_applicable', 'stig-manager', { reviewedAt: null });
+    expect(summariseCompliance([manual, imported], keys('a', 'b'), now)).toMatchObject({
+      score: 100, notApplicable: 1, staleEvidence: 0, undatedEvidence: 0,
+    });
+    expect(evidenceFreshnessOf(manual, now)).toMatchObject({
+      state: 'manual', ageDays: 912, expiresAt: null,
+    });
+  });
+
+  it('does not replace stale authoritative evidence with a fresh but weaker signal', () => {
+    const now = new Date('2026-07-01T00:00:00Z');
+    const result = summariseCompliance([
+      finding('a', 'not_a_finding', 'powerstig', { reviewedAt: '2024-01-01T00:00:00Z' }),
+      finding('a', 'not_a_finding', 'azure-policy', { reviewedAt: now }),
+    ], keys('a'), now);
+    expect(result).toMatchObject({ score: 0, staleEvidence: 1, notReviewed: 1 });
+    expect(result.bySource).toEqual({ powerstig: 1 });
   });
 });

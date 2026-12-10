@@ -14,10 +14,22 @@ import {
 import { api, apiErrorMessage } from '../hooks/useApi';
 import { usePermissions } from '../auth/AuthzProvider';
 import ComplianceDonut from '../components/ComplianceDonut';
+import FindingHistoryPanel from '../components/FindingHistoryPanel';
+import ProductCoverage from '../components/ProductCoverage';
+import ExternalAssessmentImport from '../components/ExternalAssessmentImport';
 import { formatScore } from '../utils/score';
 import type { MachineDetail, Finding } from '../types';
 
 const FINDINGS_PAGE_SIZE = 50;
+
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
 
 type FindingSortKey = 'vulnId' | 'stigId' | 'title' | 'severity' | 'status';
 
@@ -34,6 +46,7 @@ const FILTER_STATUS_OPTIONS: IDropdownOption[] = [
   { key: 'not_a_finding', text: 'Not a Finding' },
   { key: 'not_applicable', text: 'Not Applicable' },
   { key: 'not_reviewed', text: 'Not Reviewed' },
+  { key: 'stale', text: 'Stale / undated evidence' },
 ];
 
 const SEVERITY_OPTIONS: IDropdownOption[] = [
@@ -75,7 +88,12 @@ export default function MachinePage() {
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [showImport, setShowImport] = useState(false);
+  const [showProducts, setShowProducts] = useState(false);
+  const [importReceiptId, setImportReceiptId] = useState<string | null>(null);
+  const [receiptBusy, setReceiptBusy] = useState(false);
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
+  const [historyFinding, setHistoryFinding] = useState<Finding | null>(null);
   const [editStatus, setEditStatus] = useState('');
   const [editComments, setEditComments] = useState('');
   const [editDetails, setEditDetails] = useState('');
@@ -83,6 +101,7 @@ export default function MachinePage() {
   const [applyPoolId, setApplyPoolId] = useState<string>('');
   const [saving, setSaving] = useState(false);
   const [visibleFindingCount, setVisibleFindingCount] = useState(FINDINGS_PAGE_SIZE);
+  const [visibleHistoricalCount, setVisibleHistoricalCount] = useState(FINDINGS_PAGE_SIZE);
   const [findingSearch, setFindingSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState(searchParams.get('findingStatus') === 'not_evaluated' ? '' : searchParams.get('findingStatus') || '');
   const [severityFilter, setSeverityFilter] = useState(searchParams.get('severity') || '');
@@ -105,6 +124,11 @@ export default function MachinePage() {
 
   useEffect(() => {
     setVisibleFindingCount(FINDINGS_PAGE_SIZE);
+    setVisibleHistoricalCount(FINDINGS_PAGE_SIZE);
+    setHistoryFinding(null);
+    setShowImport(false);
+    setShowProducts(false);
+    setImportReceiptId(null);
     void load();
   }, [id, load]);
 
@@ -119,31 +143,52 @@ export default function MachinePage() {
     setVisibleFindingCount(FINDINGS_PAGE_SIZE);
   }, [findingSearch, statusFilter, severityFilter, sortKey, sortDescending]);
 
-  async function handleExport(format: 'ckl' | 'json' | 'csv') {
+  async function handleExport(format: 'ckl' | 'cklb' | 'json' | 'csv' | 'xccdf' | 'oscal') {
+    const assessmentPlanHref = format === 'oscal'
+      ? window.prompt('Absolute URI of the actual OSCAL assessment plan defining these STIG-native objectives (no automatic NIST crosswalk is asserted):')?.trim()
+      : undefined;
+    if (format === 'oscal' && !assessmentPlanHref) return;
     setExporting(true);
     setExportMsg(null);
     try {
       const res = await api.post(
         '/api/export/checklist',
-        { machineId: id, format },
+        { machineId: id, format, ...(assessmentPlanHref ? { assessmentPlanHref } : {}) },
         { responseType: format === 'json' ? 'json' : 'blob' },
       );
 
-      const mimeMap = { ckl: 'application/xml', json: 'application/json', csv: 'text/csv' };
-      const extMap  = { ckl: '.ckl', json: '.json', csv: '.csv' };
+      const mimeMap = { ckl: 'application/xml', cklb: 'application/json', json: 'application/json', csv: 'text/csv', xccdf: 'application/xml', oscal: 'application/json' };
+      const extMap  = { ckl: '.ckl', cklb: '.cklb', json: '.json', csv: '.csv', xccdf: '.xccdf.xml', oscal: '.oscal.json' };
       const blob = format === 'json' ? new Blob([JSON.stringify(res.data, null, 2)], { type: mimeMap.json }) : res.data as Blob;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${machine?.name}_${new Date().toISOString().slice(0, 10)}${extMap[format]}`;
-      a.click();
-      URL.revokeObjectURL(url);
+      const disposition = String(res.headers['content-disposition'] ?? '');
+      const serverFilename = /filename="([^"]+)"/i.exec(disposition)?.[1];
+      const extension = format === 'xccdf' && blob.type.includes('zip') ? '.xccdf.zip' : extMap[format];
+      downloadBlob(blob, serverFilename?.replace(/[^A-Za-z0-9._-]/g, '_')
+        || `${machine?.name}_${new Date().toISOString().slice(0, 10)}${extension}`);
       setExportMsg(`✓ Exported as ${format.toUpperCase()}`);
     } catch (e: any) {
-      setExportMsg(`✗ Export failed: ${e.message}`);
+      let detail = apiErrorMessage(e);
+      if (e.response?.data instanceof Blob) {
+        try {
+          const error = JSON.parse(await e.response.data.text());
+          detail = error.message || error.error || detail;
+        } catch { /* Non-JSON gateway error. */ }
+      }
+      setExportMsg(`✗ Export failed: ${detail}`);
     } finally {
       setExporting(false);
     }
+  }
+
+  async function downloadImportReceipt() {
+    if (!importReceiptId) return;
+    setReceiptBusy(true);
+    try {
+      const { data } = await api.get<Record<string, unknown>>(`/api/export/assessments/${encodeURIComponent(id ?? '')}/imports/${encodeURIComponent(importReceiptId)}`);
+      downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), `assessment-receipt-${importReceiptId.replace(/[^A-Za-z0-9-]/g, '_')}.json`);
+    } catch (e: unknown) {
+      setExportMsg(`✗ Receipt download failed: ${apiErrorMessage(e)}`);
+    } finally { setReceiptBusy(false); }
   }
 
   async function saveFinding() {
@@ -191,13 +236,19 @@ export default function MachinePage() {
       subMenuProps: {
         items: [
           { key: 'ckl',  text: 'Export as .ckl (STIG Viewer)',  onClick: () => { void handleExport('ckl');  } },
+          { key: 'cklb', text: 'Export as .cklb (STIG Viewer)', onClick: () => { void handleExport('cklb'); } },
           { key: 'json', text: 'Export as JSON',                onClick: () => { void handleExport('json'); } },
           { key: 'csv',  text: 'Export as CSV',                 onClick: () => { void handleExport('csv');  } },
+          { key: 'xccdf', text: 'Export as XCCDF 1.2 (ZIP for multiple releases)', onClick: () => { void handleExport('xccdf'); } },
+          { key: 'oscal', text: 'Export as OSCAL 1.1.3 assessment results', onClick: () => { void handleExport('oscal'); } },
         ],
       },
     },
     ...(has('scan:trigger')
       ? [{ key: 'scan', text: 'Assess Machine', iconProps: { iconName: 'PlaySolid' }, onClick: () => { void api.post('/api/scan/trigger', { resourceIds: [machine?.resourceId] }); } } as ICommandBarItemProps]
+      : []),
+    ...(has('findings:write')
+      ? [{ key: 'import-assessment', text: 'Import external assessment', iconProps: { iconName: 'Upload' }, onClick: () => setShowImport(true) }]
       : []),
   ];
 
@@ -227,9 +278,9 @@ export default function MachinePage() {
     { key: 'stigId', name: 'Rule', minWidth: 110, ...sortableColumn('stigId'), onRender: (f: Finding) => f.control?.stigId || '-' },
     { key: 'title', name: 'Title', minWidth: 260, isResizable: true, ...sortableColumn('title'), onRender: (f: Finding) => <span title={f.control?.title}>{f.control?.title?.slice(0, 70)}…</span> },
     { key: 'severity', name: 'Sev', minWidth: 60, ...sortableColumn('severity'), onRender: (f: Finding) => f.severity },
-    { key: 'status', name: 'Status', minWidth: 110, ...sortableColumn('status'), onRender: (f: Finding) => (
+    { key: 'status', name: 'Current status', minWidth: 110, ...sortableColumn('status'), onRender: (f: Finding) => (
       <Stack horizontal verticalAlign="center" tokens={{ childrenGap: 6 }}>
-        {statusBadge(f.status)}
+        {statusBadge(f.effectiveStatus ?? f.status)}
         {(f.manualAnswerScope === 'pool' || f.manualAnswerScope === 'platform') && (
           <span
             title={`Inherited from ${f.manualAnswerScope === 'pool'
@@ -242,6 +293,30 @@ export default function MachinePage() {
         )}
       </Stack>
     ) },
+    {
+      key: 'freshness', name: 'Evidence age', minWidth: 190, onRender: (f: Finding) => {
+        const freshness = f.freshness;
+        if (!freshness) return 'Unavailable';
+        const stale = freshness.state === 'stale' || freshness.state === 'unknown';
+        return (
+          <div title={freshness.observedAt ? `Observed ${freshness.observedAt}${freshness.expiresAt ? `; expires ${freshness.expiresAt}` : ''}` : 'No trustworthy observation date'}>
+            <Text block style={{ color: stale ? '#835b00' : undefined }}>
+              {freshness.state === 'manual' ? 'Human decision - no automatic expiry'
+                : freshness.state === 'current' ? 'Current' : freshness.state === 'stale' ? 'Stale' : 'Undated'}
+              {freshness.ageDays !== null && ` (${freshness.ageDays} days old)`}
+            </Text>
+            {stale && <Text block>Last verdict: {f.status.replace(/_/g, ' ')}</Text>}
+          </div>
+        );
+      },
+    },
+    {
+      key: 'history', name: 'History', minWidth: 90,
+      onRender: (f: Finding) => (
+        <DefaultButton text="History" ariaLabel={`History for ${f.control?.stigId ?? f.controlId}`}
+          styles={{ root: { height: 24, fontSize: 11 } }} onClick={() => setHistoryFinding(f)} />
+      ),
+    },
     {
       key: 'edit', name: '', minWidth: 60,
       onRender: (f: Finding) => (
@@ -266,7 +341,9 @@ export default function MachinePage() {
       finding.control?.title,
     ].some((value) => value?.toLowerCase().includes(normalizedSearch));
     return matchesSearch
-      && (!statusFilter || finding.status === statusFilter)
+      && (!statusFilter || (statusFilter === 'stale'
+        ? finding.freshness?.state === 'stale' || finding.freshness?.state === 'unknown'
+        : (finding.effectiveStatus ?? finding.status) === statusFilter))
       && (!severityFilter || finding.severity === severityFilter);
   });
   const sortedFindings = [...filteredFindings].sort((left, right) => {
@@ -276,7 +353,7 @@ export default function MachinePage() {
       stigId: [left.control?.stigId || '', right.control?.stigId || ''],
       title: [left.control?.title || '', right.control?.title || ''],
       severity: [SEVERITY_ORDER[left.severity], SEVERITY_ORDER[right.severity]],
-      status: [left.status, right.status],
+      status: [left.effectiveStatus ?? left.status, right.effectiveStatus ?? right.status],
     };
     const [leftValue, rightValue] = values[sortKey];
     const comparison = typeof leftValue === 'number' && typeof rightValue === 'number'
@@ -294,6 +371,16 @@ export default function MachinePage() {
   return (
     <Stack tokens={{ childrenGap: 20 }}>
       <CommandBar items={commandItems} />
+      {importReceiptId && <MessageBar messageBarType={MessageBarType.success} onDismiss={() => setImportReceiptId(null)}>
+        Imported external assessment. Receipt: {importReceiptId}
+        <DefaultButton text="Download import receipt" disabled={receiptBusy} onClick={() => { void downloadImportReceipt(); }} />
+      </MessageBar>}
+      <Panel isOpen={showImport} onDismiss={() => setShowImport(false)} headerText="Import external assessment"
+        type={PanelType.medium} closeButtonAriaLabel="Close assessment import" isBlocking>
+        {showImport && <ExternalAssessmentImport key={machine.id} machineId={machine.id} onImported={(receiptId) => {
+          setImportReceiptId(receiptId); setShowImport(false); void load();
+        }} />}
+      </Panel>
 
       {exportMsg && (
         <MessageBar messageBarType={exportMsg.startsWith('✓') ? MessageBarType.success : MessageBarType.error} onDismiss={() => setExportMsg(null)}>
@@ -367,6 +454,16 @@ export default function MachinePage() {
           <Text style={{ color: '#605e5c', fontSize: 12 }}>
             Scored rules = Open + Not a Finding + Not Reviewed + Not Evaluated. Not Applicable is excluded. The percentage is truncated, so 100% means every scored rule passes.
           </Text>
+          <Text style={{ color: '#605e5c', fontSize: 12 }}>
+            Automated evidence expires after {summary.evidenceMaxAgeDays} days. Stale or undated automated passes and N/A results count as Not Reviewed. Human decisions do not automatically expire.
+            {summary.asOf && ` Score as of ${new Date(summary.asOf).toLocaleString()}.`}
+          </Text>
+          {summary.staleEvidence > 0 && (
+            <MessageBar messageBarType={MessageBarType.warning}>
+              {summary.staleEvidence} automated result(s) require reassessment, including {summary.undatedEvidence} with no trustworthy observation date. Last verdicts are preserved.
+              <DefaultButton text="Show stale / undated evidence" onClick={() => setStatusFilter('stale')} />
+            </MessageBar>
+          )}
           {summary.scoreBasis === 'benchmark' ? (
             <Text style={{ color: '#605e5c', fontSize: 12 }}>
               Benchmark has {summary.expectedRules} rules; {summary.expectedRules! - summary.notEvaluated} have a result.
@@ -413,6 +510,11 @@ export default function MachinePage() {
           )}
         </div>
       )}
+
+      <details open={showProducts} onToggle={(event) => setShowProducts(event.currentTarget.open)}>
+        <summary>Installed products and coverage gaps</summary>
+        {showProducts && <ProductCoverage machineId={machine.id} canReview={has('stig:import')} />}
+      </details>
 
       {/* Findings table */}
       <div style={{ background: '#fff', border: '1px solid #edebe9', borderRadius: 8 }}>
@@ -478,6 +580,23 @@ export default function MachinePage() {
           </div>
         )}
       </div>
+
+      {!!machine.historicalFindings?.length && <details>
+        <summary>Historical / out-of-scope rule history ({machine.historicalFindings.length})</summary>
+        <Stack tokens={{ childrenGap: 8 }} style={{ padding: 12 }}>
+          {machine.historicalFindings.slice(0, visibleHistoricalCount).map((finding) => <DefaultButton
+            key={finding.id} text={`History: ${finding.controlId}`}
+            onClick={() => setHistoryFinding(finding)}
+          />)}
+          {machine.historicalFindings.length > visibleHistoricalCount && <DefaultButton
+            text="Show more historical rules"
+            onClick={() => setVisibleHistoricalCount((count) => count + FINDINGS_PAGE_SIZE)}
+          />}
+        </Stack>
+      </details>}
+      {historyFinding && <FindingHistoryPanel key={`${machine.id}:${historyFinding.id}`}
+        machineId={machine.id} findingId={historyFinding.id} onDismiss={() => setHistoryFinding(null)}
+      />}
 
       {/* Edit finding panel */}
       <Panel

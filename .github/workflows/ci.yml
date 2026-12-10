@@ -54,6 +54,16 @@ jobs:
         working-directory: frontend
         run: npm test -- --passWithNoTests
 
+      - name: Install isolated product-review browser tests
+        working-directory: e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run isolated product-review browser tests
+        working-directory: e2e
+        run: npm test -- --config productCoverage.config.ts
+
   # ────────────────────────────────────────────────────────────────────────────
   # Infrastructure — compile main.bicep and prove the checked-in ARM template
   # (shipped to end users by the Deploy-to-Azure button) is byte-for-byte what

@@ -8,6 +8,12 @@ import { ParsedControl } from '../stigs/xccdfParser';
 import { CatalogEntry, fetchStigCatalog } from '../stigs/stigCatalog';
 import { downloadStigZip } from '../stigs/xccdfDownloader';
 import { importCatalogEntry } from '../stigs/stigImporter';
+import { PublisherManifestEntity } from '../models/PublisherManifest';
+import { publisherFixture } from './fixtures/publisher';
+
+jest.mock('../stigs/publisherProvenance', () => ({
+  ...jest.requireActual('../stigs/publisherProvenance'), persistPublisherManifest: jest.fn().mockResolvedValue(undefined),
+}));
 
 jest.mock('../stigs/stigCatalog', () => ({
   ...jest.requireActual('../stigs/stigCatalog'), fetchStigCatalog: jest.fn(),
@@ -88,6 +94,13 @@ describe('STIG release comparison', () => {
       status: 'ready', sourceHash: 'a'.repeat(64), downloadUrl: entry.downloadUrl, filename: entry.filename,
       releaseDate: null, errorMessage: null,
     });
+    const proof = publisherFixture({
+      sourceUrl: entry.downloadUrl, sha256: candidate.sourceHash, benchmarkId: benchmark.benchmarkId,
+      version: candidate.version, kind: 'stig-archive',
+    });
+    candidate.publisherProvenance = proof;
+    jest.spyOn(ds.getRepository(PublisherManifestEntity), 'findOne')
+      .mockResolvedValue(Object.assign(new PublisherManifestEntity(), { id: proof.manifestSha256, envelope: proof.envelope }));
     const benchmarkRepo = ds.getRepository(StigBenchmarkEntity);
     jest.spyOn(benchmarkRepo, 'find').mockResolvedValue([benchmark]);
     jest.spyOn(benchmarkRepo, 'findOne').mockResolvedValue(benchmark);
@@ -115,6 +128,7 @@ describe('STIG release comparison', () => {
     jest.mocked(fetchStigCatalog).mockResolvedValue({ entries: [entry], fetchedAt: new Date() });
     jest.mocked(downloadStigZip).mockResolvedValue({
       xccdfXml: xml, sha256: 'a'.repeat(64), filename: entry.filename, fromCache: false,
+      publisherProvenance: proof,
     });
     jest.mocked(importCatalogEntry).mockResolvedValue({
       benchmarkId: benchmark.benchmarkId, title: benchmark.title, version: candidate.version,
@@ -149,6 +163,9 @@ describe('STIG release comparison', () => {
       jest.mocked(downloadStigZip).mockResolvedValue({
         xccdfXml: xml.replace('Example_STIG', 'MS_Windows_Server_2022_STIG').replace('Example STIG', benchmark.title),
         sha256: 'a'.repeat(64), filename: entry.filename, fromCache: false,
+        publisherProvenance: publisherFixture({
+          sourceUrl: entry.downloadUrl, sha256: 'a'.repeat(64), benchmarkId: 'MS_Windows_Server_2022_STIG', version: 'V2R9', kind: 'stig-archive',
+        }),
       });
       const results = await stageAvailableReleases(ds);
       expect(results[0].error).toBeUndefined();
@@ -169,6 +186,9 @@ describe('STIG release comparison', () => {
       const { ds, xml, saved } = lifecycleFixture();
       jest.mocked(downloadStigZip).mockResolvedValue({
         xccdfXml: xml.replace('V2R9', 'V2R8'), sha256: 'a'.repeat(64), filename: 'Example.zip', fromCache: false,
+        publisherProvenance: publisherFixture({
+          sourceUrl: 'https://dl.dod.cyber.mil/Example.zip', sha256: 'a'.repeat(64), benchmarkId: 'Example_STIG', version: 'V2R9', kind: 'stig-archive',
+        }),
       });
       const results = await stageAvailableReleases(ds);
       expect(results[0].error).toContain('Release mismatch');
@@ -185,7 +205,12 @@ describe('STIG release comparison', () => {
         entries: [entry, { ...entry, title: 'Other STIG - Ver 2, Rel 9' }], fetchedAt: new Date(),
       });
       jest.mocked(downloadStigZip).mockRejectedValueOnce(new Error('Download failed'))
-        .mockResolvedValueOnce({ xccdfXml: xml.replace(/Example/g, 'Other'), sha256: 'b'.repeat(64), filename: 'Other.zip', fromCache: false });
+        .mockResolvedValueOnce({
+          xccdfXml: xml.replace(/Example/g, 'Other'), sha256: 'b'.repeat(64), filename: 'Other.zip', fromCache: false,
+          publisherProvenance: publisherFixture({
+            sourceUrl: entry.downloadUrl, sha256: 'b'.repeat(64), benchmarkId: 'Other_STIG', version: 'V2R9', kind: 'stig-archive',
+          }),
+        });
       const results = await stageAvailableReleases(ds);
       expect(results).toHaveLength(2);
       expect(results[0].error).toBe('Download failed');
@@ -202,6 +227,15 @@ describe('STIG release comparison', () => {
       }));
       expect(saved.at(-1)?.status).toBe('applied');
       expect(runner.release).toHaveBeenCalled();
+    });
+
+    it('fails and reports a previously staged release after publisher trust is revoked, without importing it', async () => {
+      const { ds, candidate, candidateRepo, saved } = lifecycleFixture();
+      jest.mocked(candidateRepo.findOne).mockResolvedValue(candidate);
+      delete process.env.STIG_PUBLISHER_TRUST_JSON;
+      await expect(applyReleaseCandidate(ds, candidate.id, 'operator')).rejects.toThrow('No trusted publisher keys');
+      expect(importCatalogEntry).not.toHaveBeenCalled();
+      expect(saved.at(-1)).toMatchObject({ status: 'failed', errorMessage: expect.stringContaining('No trusted publisher keys') });
     });
 
     it('does not apply an unvalidated failed package', async () => {
@@ -234,6 +268,13 @@ describe('STIG release comparison', () => {
       benchmark.active = false;
       candidate.status = state;
       candidate.validatedBenchmarkId = 'Replacement_STIG';
+      const proof = publisherFixture({
+        sourceUrl: candidate.downloadUrl, sha256: candidate.sourceHash, benchmarkId: 'Replacement_STIG',
+        version: candidate.version, kind: 'stig-archive',
+      });
+      candidate.publisherProvenance = proof;
+      jest.mocked(ds.getRepository(PublisherManifestEntity).findOne)
+        .mockResolvedValue(Object.assign(new PublisherManifestEntity(), { id: proof.manifestSha256, envelope: proof.envelope }));
       jest.mocked(candidateRepo.findOne).mockResolvedValue(candidate);
       jest.mocked(ds.getRepository(StigBenchmarkEntity).findOne).mockResolvedValueOnce(benchmark)
         .mockResolvedValueOnce(Object.assign(new StigBenchmarkEntity(), { id: 'replacement', title: benchmark.title }));

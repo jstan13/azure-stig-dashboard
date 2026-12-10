@@ -4,12 +4,16 @@ import { In } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { AppDataSource } from '../database/dataSource';
 import { requirePermission, resolveRoles } from '../middleware/authz';
-import { primaryGlobalRole, permittedAnyScope } from '../auth/can';
+import { primaryGlobalRole, permittedAnyScope, permittedGlobally } from '../auth/can';
 import { createError } from '../middleware/errorHandler';
 import { ImportedChecklistEntity } from '../models/ImportedChecklist';
 import { ChecklistRuleEntity } from '../models/ChecklistRule';
 import { ChecklistBatchEntity } from '../models/ChecklistBatch';
 import { CollectionEntity } from '../models/Collection';
+import { AssetPoolEntity } from '../models/AssetPool';
+import { poolPath } from '../services/assessmentHierarchy';
+import { checklistFilters, filterChecklists, listChecklistInventory, inventoryLinkSchema, linkChecklistInventory } from '../checklists/inventory';
+import { checklistRetentionPolicy, previewChecklistRetention, lifecycleSchema, changeChecklistLifecycle } from '../checklists/retention';
 import { CHECKLIST_LIMITS } from '../checklists/cklb';
 import {
   ChecklistActor, importSchema, assessmentSchema, commitSchema, checklistTransaction,
@@ -26,6 +30,7 @@ const pagination = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(100),
   search: z.string().trim().max(200).default(''),
 });
+const filteredPagination = pagination.extend(checklistFilters.shape);
 const key = z.string().regex(/^[a-f0-9]{64}$/);
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -50,10 +55,16 @@ router.get('/config', async (req, res, next) => {
         .filter((collection) => checklistScopeAllowed(actor, collection.id, 'findings:write'))
         .map(({ id, name }) => ({ id, name }))
       : [];
+    const pools = ready && permittedAnyScope(actor.roles, 'dashboard:read')
+      ? await AppDataSource.getRepository(AssetPoolEntity).find({ order: { name: 'ASC' } }) : [];
     res.json({
       enabled: enabled(), available: ready, limits: CHECKLIST_LIMITS, collections,
       canImport: permittedAnyScope(actor.roles, 'findings:write'),
       canImportGlobally: checklistScopeAllowed(actor, null, 'findings:write'),
+      canManageLifecycle: permittedGlobally(actor.roles, 'collection:manage'),
+      retention: checklistRetentionPolicy(),
+      pools: pools.filter((pool) => poolPath(pools, pool.id).every((ancestor) => ancestor.status === 'active'))
+        .map((pool) => ({ id: pool.id, name: poolPath(pools, pool.id).map((ancestor) => ancestor.name).join(' / ') })),
     });
   } catch (error) { next(error); }
 });
@@ -89,10 +100,13 @@ router.post('/imports', requirePermission('findings:write'), uploadParser, async
 
 router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
   try {
-    const { offset, limit, search } = parse(pagination, req.query);
-    const scope = visibleChecklistScope(await actorOf(req), 'dashboard:read');
+    const filters = parse(filteredPagination, req.query);
+    const { offset, limit, search } = filters;
+    const actor = await actorOf(req);
+    const scope = visibleChecklistScope(actor, 'dashboard:read');
     const query = AppDataSource.getRepository(ImportedChecklistEntity).createQueryBuilder('checklist')
       .where(scope.sql, scope.parameters);
+    await filterChecklists(AppDataSource, actor, query, filters);
     if (search) query.andWhere('(checklist."hostName" ILIKE :search OR checklist."sourceFilename" ILIKE :search OR checklist."technologyArea" ILIKE :search)', { search: `%${search}%` });
     const [docs, total] = await query.orderBy('checklist.importedAt', 'DESC').addOrderBy('checklist.id', 'ASC').skip(offset).take(limit).getManyAndCount();
     const counts = docs.length ? await AppDataSource.getRepository(ChecklistRuleEntity).createQueryBuilder('rule')
@@ -106,10 +120,12 @@ router.get('/', requirePermission('dashboard:read'), async (req, res, next) => {
 
 router.get('/groups', requirePermission('dashboard:read'), async (req, res, next) => {
   try {
-    const scope = visibleChecklistScope(await actorOf(req), 'dashboard:read');
-    const rows = await AppDataSource.getRepository(ChecklistRuleEntity).createQueryBuilder('rule')
-      .innerJoin('rule.checklist', 'checklist').where(scope.sql, scope.parameters)
-      .select('rule.benchmarkKey', 'key').addSelect('rule.benchmarkId', 'id')
+    const actor = await actorOf(req);
+    const scope = visibleChecklistScope(actor, 'dashboard:read');
+    const query = AppDataSource.getRepository(ChecklistRuleEntity).createQueryBuilder('rule')
+      .innerJoin('rule.checklist', 'checklist').where(scope.sql, scope.parameters);
+    await filterChecklists(AppDataSource, actor, query, parse(checklistFilters, req.query));
+    const rows = await query.select('rule.benchmarkKey', 'key').addSelect('rule.benchmarkId', 'id')
       .addSelect('MIN(rule.benchmarkTitle)', 'title').addSelect('rule.version', 'version').addSelect('rule.releaseInfo', 'releaseInfo')
       .addSelect('COUNT(DISTINCT rule.checklistId)', 'checklists')
       .groupBy('rule.benchmarkKey').addGroupBy('rule.benchmarkId').addGroupBy('rule.version').addGroupBy('rule.releaseInfo')
@@ -121,10 +137,13 @@ router.get('/groups', requirePermission('dashboard:read'), async (req, res, next
 
 router.get('/rules', requirePermission('dashboard:read'), async (req, res, next) => {
   try {
-    const { benchmarkKey, offset, limit, search } = parse(pagination.extend({ benchmarkKey: key }), req.query);
-    const scope = visibleChecklistScope(await actorOf(req), 'dashboard:read');
+    const filters = parse(filteredPagination.extend({ benchmarkKey: key }), req.query);
+    const { benchmarkKey, offset, limit, search } = filters;
+    const actor = await actorOf(req);
+    const scope = visibleChecklistScope(actor, 'dashboard:read');
     const query = AppDataSource.getRepository(ChecklistRuleEntity).createQueryBuilder('rule')
       .innerJoin('rule.checklist', 'checklist').where(scope.sql, scope.parameters).andWhere('rule.benchmarkKey = :benchmarkKey', { benchmarkKey });
+    await filterChecklists(AppDataSource, actor, query, filters);
     if (search) query.andWhere('(rule.vulnId ILIKE :search OR rule.ruleId ILIKE :search OR rule.ruleVersion ILIKE :search OR rule.title ILIKE :search)', { search: `%${search}%` });
     const data = await query.select('rule.ruleKey', 'key').addSelect('rule.ruleId', 'ruleId')
       .addSelect('rule.vulnId', 'vulnId').addSelect('rule.ruleVersion', 'ruleVersion').addSelect('MIN(rule.title)', 'title')
@@ -138,13 +157,44 @@ router.get('/rules', requirePermission('dashboard:read'), async (req, res, next)
 
 router.get('/targets', requirePermission('dashboard:read'), async (req, res, next) => {
   try {
-    const { ruleKey, offset, limit, search } = parse(pagination.extend({ ruleKey: key }), req.query);
-    const scope = visibleChecklistScope(await actorOf(req), 'dashboard:read');
+    const filters = parse(filteredPagination.extend({ ruleKey: key }), req.query);
+    const { ruleKey, offset, limit, search } = filters;
+    const actor = await actorOf(req);
+    const scope = visibleChecklistScope(actor, 'dashboard:read');
     const query = AppDataSource.getRepository(ChecklistRuleEntity).createQueryBuilder('rule')
       .innerJoinAndSelect('rule.checklist', 'checklist').where(scope.sql, scope.parameters).andWhere('rule.ruleKey = :ruleKey', { ruleKey });
+    await filterChecklists(AppDataSource, actor, query, filters);
     if (search) query.andWhere('(checklist."hostName" ILIKE :search OR checklist."sourceFilename" ILIKE :search)', { search: `%${search}%` });
     const [data, total] = await query.orderBy('checklist.hostName', 'ASC').addOrderBy('rule.id', 'ASC').skip(offset).take(limit).getManyAndCount();
     res.json({ data, total, offset, limit });
+  } catch (error) { next(error); }
+});
+
+router.get('/inventory', requirePermission('dashboard:read'), async (req, res, next) => {
+  try {
+    const { search, checklistId } = parse(z.object({
+      search: z.string().trim().max(200).default(''), checklistId: z.string().uuid().optional(),
+    }), req.query);
+    res.json(await listChecklistInventory(AppDataSource, await actorOf(req), search, checklistId));
+  } catch (error) { next(error); }
+});
+
+router.patch('/:id/inventory-link', requirePermission('findings:write'), async (req, res, next) => {
+  try {
+    res.json(await linkChecklistInventory(AppDataSource, await actorOf(req),
+      parse(z.string().uuid(), req.params.id), parse(inventoryLinkSchema, req.body)));
+  } catch (error) { next(error); }
+});
+
+router.get('/retention', requirePermission('collection:manage'), async (_req, res, next) => {
+  try { res.json(await previewChecklistRetention(AppDataSource)); }
+  catch (error) { next(error); }
+});
+
+router.post('/:id/lifecycle', requirePermission('collection:manage'), async (req, res, next) => {
+  try {
+    res.json(await changeChecklistLifecycle(AppDataSource, await actorOf(req),
+      parse(z.string().uuid(), req.params.id), parse(lifecycleSchema, req.body)));
   } catch (error) { next(error); }
 });
 
@@ -169,10 +219,15 @@ router.get('/batches', requirePermission('dashboard:read'), async (req, res, nex
     const ids = [...new Set(batches.flatMap((batch) => batch.changes.map((change) => change.checklistId)))];
     const docs = ids.length ? await AppDataSource.getRepository(ImportedChecklistEntity).findBy({ id: In(ids) }) : [];
     const readable = new Set(docs.filter((doc) => checklistScopeAllowed(actor, doc.collectionId, 'dashboard:read')).map((doc) => doc.id));
-    const writable = new Set(docs.filter((doc) => checklistScopeAllowed(actor, doc.collectionId, 'findings:write')).map((doc) => doc.id));
+    const writable = new Set(docs.filter((doc) => !doc.archivedAt && checklistScopeAllowed(actor, doc.collectionId, 'findings:write')).map((doc) => doc.id));
+    const existing = new Set(docs.map((doc) => doc.id));
     res.json({
-      data: batches.filter((batch) => batch.changes.every((change) => readable.has(change.checklistId)))
-        .map((batch) => ({ ...batch, canUndo: batch.changes.every((change) => writable.has(change.checklistId)) })),
+      data: batches.filter((batch) => batch.changes.every((change) => readable.has(change.checklistId)
+        || (!existing.has(change.checklistId) && permittedGlobally(actor.roles, 'dashboard:read'))))
+        .map((batch) => ({
+          ...batch, canUndo: batch.changes.every((change) => writable.has(change.checklistId)),
+          purgedChecklistIds: [...new Set(batch.changes.filter((change) => !existing.has(change.checklistId)).map((change) => change.checklistId))],
+        })),
       hasMore: batches.length === limit, offset, limit,
     });
   } catch (error) { next(error); }
