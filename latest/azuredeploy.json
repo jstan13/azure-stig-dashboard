@@ -5,9 +5,9 @@
     "_generator": {
       "name": "bicep",
       "version": "0.43.8.12551",
-      "templateHash": "13731745554701725932"
+      "templateHash": "1691575087616027953"
     },
-    "releaseTag": "v0.6.0"
+    "releaseTag": "v0.7.0"
   },
   "parameters": {
     "baseName": {
@@ -122,6 +122,27 @@
       "defaultValue": true,
       "metadata": {
         "description": "Enforce strict finding traceability on exports"
+      }
+    },
+    "stigPublisherTrustJson": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "JSON public-key trust anchors authenticated from the actual STIG publishers. Empty blocks all new content activation; never substitute project/team signing keys."
+      }
+    },
+    "stigPublisherManifestUrl": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "HTTPS compact-JWS manifest from a configured publisher origin. No unverified feed or key is assumed."
+      }
+    },
+    "productInventoryWorkspaceIds": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional comma-separated existing Log Analytics workspace UUIDs for read-only ConfigurationData software inventory. Grant workspace-level Log Analytics Reader separately through IaC."
       }
     },
     "lockdownNetworking": {
@@ -286,28 +307,28 @@
     },
     "releaseTag": {
       "type": "string",
-      "defaultValue": "v0.6.0",
+      "defaultValue": "v0.7.0",
       "metadata": {
         "description": "Release tag currently deployed. Release builds set this; leave empty for source deployments."
       }
     },
     "backendImage": {
       "type": "string",
-      "defaultValue": "ghcr.io/jstan13/stig-backend@sha256:45a8f121fed918c0cad2b44d47d4b504ca4ed91e61390bd43f763d254b4a8068",
+      "defaultValue": "ghcr.io/jstan13/stig-backend@sha256:3e052302417b434c87b3c3e5f7f3ed9c0ae68eafdfd9e04216b3f040aecec3b7",
       "metadata": {
         "description": "Backend container image, e.g. ghcr.io/org/stig-backend@sha256:... Leave empty to deploy code from source (azd)."
       }
     },
     "frontendImage": {
       "type": "string",
-      "defaultValue": "ghcr.io/jstan13/stig-frontend@sha256:f7f6dec5e00a12269992e6ea65907ed16c120b81a6aac2fa53e0c80d9c6f104e",
+      "defaultValue": "ghcr.io/jstan13/stig-frontend@sha256:89a05d0a3291f2825d89b1dac19e166389ee89eb17d3b97d272362e3e40b5942",
       "metadata": {
         "description": "Frontend container image, e.g. ghcr.io/org/stig-frontend@sha256:... Leave empty to deploy code from source (azd)."
       }
     },
     "schedulerPackageUrl": {
       "type": "string",
-      "defaultValue": "https://github.com/jstan13/azure-stig-dashboard/releases/download/v0.6.0/scheduler.zip",
+      "defaultValue": "https://github.com/jstan13/azure-stig-dashboard/releases/download/v0.7.0/scheduler.zip",
       "metadata": {
         "description": "Public URL of the scheduler Function zip package. Leave empty to deploy code from source (azd)."
       }
@@ -370,6 +391,7 @@
     "lawName": "[format('{0}-law', parameters('baseName'))]",
     "funcName": "[format('{0}-func', parameters('baseName'))]",
     "funcStorageName": "[take(replace(format('{0}funcsa', parameters('baseName')), '-', ''), 24)]",
+    "scanStorageName": "[format('{0}{1}audit', take(replace(parameters('baseName'), '-', ''), 6), uniqueString(resourceGroup().id, parameters('baseName')))]",
     "keyVaultName": "[take(replace(format('{0}-stig-kv', parameters('baseName')), '-', ''), 24)]",
     "kvSecretsUserRoleId": "4633458b-17de-408a-b874-0445c86b69e6",
     "isGov": "[or(equals(parameters('cloudEnvironment'), 'AzureUSGovernment'), equals(parameters('cloudEnvironment'), 'AzureUSGovernmentDoD'))]",
@@ -588,7 +610,7 @@
       "type": "Microsoft.Web/sites/config",
       "apiVersion": "2023-01-01",
       "name": "[format('{0}/{1}', variables('backendName'), 'appsettings')]",
-      "properties": "[toObject(concat(createArray(createObject('name', 'NODE_ENV', 'value', 'production'), createObject('name', 'MOCK_MODE', 'value', if(parameters('mockMode'), 'true', 'false')), createObject('name', 'ALLOW_MOCK_IN_PRODUCTION', 'value', if(parameters('mockMode'), 'true', 'false')), createObject('name', 'STRICT_TRACEABILITY', 'value', if(parameters('strictTraceability'), 'true', 'false')), createObject('name', 'AUTO_UPDATE_MODE', 'value', parameters('autoUpdateMode')), createObject('name', 'AUTO_UPDATE_REQUIRE_APPROVAL', 'value', if(parameters('autoUpdateRequireApproval'), 'true', 'false')), createObject('name', 'AUTO_UPDATE_DAY', 'value', if(less(parameters('autoUpdateDay'), 0), '', string(parameters('autoUpdateDay')))), createObject('name', 'AUTO_UPDATE_HOUR', 'value', string(parameters('autoUpdateHour'))), createObject('name', 'AUTO_UPDATE_TIME_ZONE', 'value', parameters('autoUpdateTimeZone')), createObject('name', 'BUSINESS_HOURS_MODE', 'value', if(parameters('businessHoursMode'), 'true', 'false')), createObject('name', 'BUSINESS_HOURS_AUTO_SHUTDOWN', 'value', if(parameters('autoShutdownOutsideBusinessHours'), 'true', 'false')), createObject('name', 'BUSINESS_HOURS_TIME_ZONE', 'value', parameters('businessHoursTimeZone')), createObject('name', 'BUSINESS_HOURS_START_HOUR', 'value', string(parameters('businessHoursStartHour'))), createObject('name', 'BUSINESS_HOURS_END_HOUR', 'value', string(parameters('businessHoursEndHour'))), createObject('name', 'RELEASE_TAG', 'value', parameters('releaseTag')), createObject('name', 'AZURE_CLOUD', 'value', parameters('cloudEnvironment')), createObject('name', 'AZURE_AUTHORITY_HOST', 'value', variables('authorityHost')), createObject('name', 'AZURE_GRAPH_ENDPOINT', 'value', variables('graphHost')), createObject('name', 'AZURE_ARM_ENDPOINT', 'value', variables('armHost')), createObject('name', 'POWERSTIG_PACKAGE_URL', 'value', parameters('powerStigPackageUrl')), createObject('name', 'POWERSTIG_REPOSITORY', 'value', parameters('powerStigRepository')), createObject('name', 'POWERSTIG_ALLOW_INSTALL', 'value', if(parameters('powerStigAllowInstall'), 'true', 'false')), createObject('name', 'AZURE_TENANT_ID', 'value', parameters('azureTenantId')), createObject('name', 'AZURE_CLIENT_ID', 'value', parameters('azureClientId')), createObject('name', 'AZURE_CLIENT_SECRET', 'value', format('@Microsoft.KeyVault(SecretUri={0})', reference(resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'AZURE-CLIENT-SECRET'), '2023-07-01').secretUri)), createObject('name', 'EMASS_CONFIG_ENCRYPTION_KEY', 'value', format('@Microsoft.KeyVault(SecretUri={0})', reference(resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'EMASS-CONFIG-ENCRYPTION-KEY'), '2023-07-01').secretUri)), createObject('name', 'AZURE_SUBSCRIPTION_ID', 'value', subscription().subscriptionId), createObject('name', 'AZURE_SUBSCRIPTION_IDS', 'value', subscription().subscriptionId), createObject('name', 'APPINSIGHTS_INSTRUMENTATIONKEY', 'value', reference(resourceId('Microsoft.Insights/components', variables('aiName')), '2020-02-02').InstrumentationKey), createObject('name', 'FRONTEND_URL', 'value', format('https://{0}.{1}', variables('frontendName'), variables('appHostSuffix')))), if(parameters('mockMode'), createArray(), createArray(createObject('name', 'DB_HOST', 'value', reference(resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('dbServerName')), '2023-06-01-preview').fullyQualifiedDomainName), createObject('name', 'DB_PORT', 'value', '5432'), createObject('name', 'DB_NAME', 'value', variables('dbName')), createObject('name', 'DB_USER', 'value', parameters('dbAdminLogin')), createObject('name', 'DB_PASSWORD', 'value', format('@Microsoft.KeyVault(SecretUri={0})', reference(resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'DB-PASSWORD'), '2023-07-01').secretUri)), createObject('name', 'DB_SSL', 'value', 'true'))), if(empty(parameters('backendImage')), createArray(createObject('name', 'WEBSITE_NODE_DEFAULT_VERSION', 'value', '~22'), createObject('name', 'SCM_DO_BUILD_DURING_DEPLOYMENT', 'value', 'false'), createObject('name', 'ENABLE_ORYX_BUILD', 'value', 'false')), createArray(createObject('name', 'WEBSITES_PORT', 'value', '3001'), createObject('name', 'DOCKER_REGISTRY_SERVER_URL', 'value', variables('backendRegistryUrl')), createObject('name', 'WEBSITES_ENABLE_APP_SERVICE_STORAGE', 'value', 'false')))), lambda('s', lambdaVariables('s').name), lambda('s', lambdaVariables('s').value))]",
+      "properties": "[toObject(concat(createArray(createObject('name', 'NODE_ENV', 'value', 'production'), createObject('name', 'MOCK_MODE', 'value', if(parameters('mockMode'), 'true', 'false')), createObject('name', 'ALLOW_MOCK_IN_PRODUCTION', 'value', if(parameters('mockMode'), 'true', 'false')), createObject('name', 'STRICT_TRACEABILITY', 'value', if(parameters('strictTraceability'), 'true', 'false')), createObject('name', 'STIG_PUBLISHER_TRUST_JSON', 'value', parameters('stigPublisherTrustJson')), createObject('name', 'STIG_PUBLISHER_MANIFEST_URL', 'value', parameters('stigPublisherManifestUrl')), createObject('name', 'PRODUCT_INVENTORY_WORKSPACE_IDS', 'value', parameters('productInventoryWorkspaceIds')), createObject('name', 'AUTO_UPDATE_MODE', 'value', parameters('autoUpdateMode')), createObject('name', 'AUTO_UPDATE_REQUIRE_APPROVAL', 'value', if(parameters('autoUpdateRequireApproval'), 'true', 'false')), createObject('name', 'AUTO_UPDATE_DAY', 'value', if(less(parameters('autoUpdateDay'), 0), '', string(parameters('autoUpdateDay')))), createObject('name', 'AUTO_UPDATE_HOUR', 'value', string(parameters('autoUpdateHour'))), createObject('name', 'AUTO_UPDATE_TIME_ZONE', 'value', parameters('autoUpdateTimeZone')), createObject('name', 'BUSINESS_HOURS_MODE', 'value', if(parameters('businessHoursMode'), 'true', 'false')), createObject('name', 'BUSINESS_HOURS_AUTO_SHUTDOWN', 'value', if(parameters('autoShutdownOutsideBusinessHours'), 'true', 'false')), createObject('name', 'BUSINESS_HOURS_TIME_ZONE', 'value', parameters('businessHoursTimeZone')), createObject('name', 'BUSINESS_HOURS_START_HOUR', 'value', string(parameters('businessHoursStartHour'))), createObject('name', 'BUSINESS_HOURS_END_HOUR', 'value', string(parameters('businessHoursEndHour'))), createObject('name', 'RELEASE_TAG', 'value', parameters('releaseTag')), createObject('name', 'AZURE_CLOUD', 'value', parameters('cloudEnvironment')), createObject('name', 'AZURE_AUTHORITY_HOST', 'value', variables('authorityHost')), createObject('name', 'AZURE_GRAPH_ENDPOINT', 'value', variables('graphHost')), createObject('name', 'AZURE_ARM_ENDPOINT', 'value', variables('armHost')), createObject('name', 'POWERSTIG_PACKAGE_URL', 'value', parameters('powerStigPackageUrl')), createObject('name', 'POWERSTIG_REPOSITORY', 'value', parameters('powerStigRepository')), createObject('name', 'POWERSTIG_ALLOW_INSTALL', 'value', if(parameters('powerStigAllowInstall'), 'true', 'false')), createObject('name', 'AZURE_TENANT_ID', 'value', parameters('azureTenantId')), createObject('name', 'AZURE_CLIENT_ID', 'value', parameters('azureClientId')), createObject('name', 'AZURE_CLIENT_SECRET', 'value', format('@Microsoft.KeyVault(SecretUri={0})', reference(resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'AZURE-CLIENT-SECRET'), '2023-07-01').secretUri)), createObject('name', 'EMASS_CONFIG_ENCRYPTION_KEY', 'value', format('@Microsoft.KeyVault(SecretUri={0})', reference(resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'EMASS-CONFIG-ENCRYPTION-KEY'), '2023-07-01').secretUri)), createObject('name', 'AZURE_SUBSCRIPTION_ID', 'value', subscription().subscriptionId), createObject('name', 'AZURE_SUBSCRIPTION_IDS', 'value', subscription().subscriptionId), createObject('name', 'APPINSIGHTS_INSTRUMENTATIONKEY', 'value', reference(resourceId('Microsoft.Insights/components', variables('aiName')), '2020-02-02').InstrumentationKey), createObject('name', 'FRONTEND_URL', 'value', format('https://{0}.{1}', variables('frontendName'), variables('appHostSuffix')))), if(parameters('mockMode'), createArray(), createArray(createObject('name', 'DB_HOST', 'value', reference(resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('dbServerName')), '2023-06-01-preview').fullyQualifiedDomainName), createObject('name', 'DB_PORT', 'value', '5432'), createObject('name', 'DB_NAME', 'value', variables('dbName')), createObject('name', 'DB_USER', 'value', parameters('dbAdminLogin')), createObject('name', 'DB_PASSWORD', 'value', format('@Microsoft.KeyVault(SecretUri={0})', reference(resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'DB-PASSWORD'), '2023-07-01').secretUri)), createObject('name', 'DB_SSL', 'value', 'true'))), if(parameters('mockMode'), createArray(), createArray(createObject('name', 'AZURE_STORAGE_ACCOUNT_NAME', 'value', variables('scanStorageName')))), if(empty(parameters('backendImage')), createArray(createObject('name', 'WEBSITE_NODE_DEFAULT_VERSION', 'value', '~22'), createObject('name', 'SCM_DO_BUILD_DURING_DEPLOYMENT', 'value', 'false'), createObject('name', 'ENABLE_ORYX_BUILD', 'value', 'false')), createArray(createObject('name', 'WEBSITES_PORT', 'value', '3001'), createObject('name', 'DOCKER_REGISTRY_SERVER_URL', 'value', variables('backendRegistryUrl')), createObject('name', 'WEBSITES_ENABLE_APP_SERVICE_STORAGE', 'value', 'false')))), lambda('s', lambdaVariables('s').name), lambda('s', lambdaVariables('s').value))]",
       "dependsOn": [
         "[resourceId('Microsoft.Insights/components', variables('aiName'))]",
         "[resourceId('Microsoft.Web/sites', variables('backendName'))]",
@@ -596,7 +618,8 @@
         "[resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'AZURE-CLIENT-SECRET')]",
         "[resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'DB-PASSWORD')]",
         "[resourceId('Microsoft.KeyVault/vaults/secrets', variables('keyVaultName'), 'EMASS-CONFIG-ENCRYPTION-KEY')]",
-        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('dbServerName'))]"
+        "[resourceId('Microsoft.DBforPostgreSQL/flexibleServers', variables('dbServerName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('scanStorageName'))]"
       ]
     },
     {
@@ -612,6 +635,61 @@
       "dependsOn": [
         "[resourceId('Microsoft.Web/sites', variables('backendName'))]",
         "[resourceId('Microsoft.KeyVault/vaults', variables('keyVaultName'))]"
+      ]
+    },
+    {
+      "condition": "[not(parameters('mockMode'))]",
+      "type": "Microsoft.Storage/storageAccounts",
+      "apiVersion": "2023-01-01",
+      "name": "[variables('scanStorageName')]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard_LRS"
+      },
+      "kind": "StorageV2",
+      "properties": {
+        "accessTier": "Hot",
+        "minimumTlsVersion": "TLS1_2",
+        "allowBlobPublicAccess": false,
+        "allowSharedKeyAccess": false,
+        "supportsHttpsTrafficOnly": true
+      }
+    },
+    {
+      "condition": "[not(parameters('mockMode'))]",
+      "type": "Microsoft.Storage/storageAccounts/blobServices",
+      "apiVersion": "2023-01-01",
+      "name": "[format('{0}/{1}', variables('scanStorageName'), 'default')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('scanStorageName'))]"
+      ]
+    },
+    {
+      "condition": "[not(parameters('mockMode'))]",
+      "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+      "apiVersion": "2023-01-01",
+      "name": "[format('{0}/{1}/{2}', variables('scanStorageName'), 'default', 'stig-scan-results')]",
+      "properties": {
+        "publicAccess": "None"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts/blobServices', variables('scanStorageName'), 'default')]"
+      ]
+    },
+    {
+      "condition": "[not(parameters('mockMode'))]",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[resourceId('Microsoft.Storage/storageAccounts', variables('scanStorageName'))]",
+      "name": "[guid(resourceId('Microsoft.Storage/storageAccounts', variables('scanStorageName')), resourceId('Microsoft.Web/sites', variables('backendName')), 'scan-results-blob-contributor')]",
+      "properties": {
+        "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')]",
+        "principalId": "[reference(resourceId('Microsoft.Web/sites', variables('backendName')), '2023-01-01', 'full').identity.principalId]",
+        "principalType": "ServicePrincipal"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Web/sites', variables('backendName'))]",
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('scanStorageName'))]"
       ]
     },
     {
@@ -943,7 +1021,7 @@
             "_generator": {
               "name": "bicep",
               "version": "0.43.8.12551",
-              "templateHash": "6193822524415760461"
+              "templateHash": "17360195149526740113"
             }
           },
           "parameters": {
@@ -967,7 +1045,7 @@
               "name": "[guid(resourceGroup().id, 'runcommand-remediation-role')]",
               "properties": {
                 "roleName": "[format('{0}-runcommand-remediator-{1}', parameters('baseName'), uniqueString(resourceGroup().id))]",
-                "description": "Least-privilege role for STIG remediation RunCommand execution only",
+                "description": "Scoped STIG assessment and remediation execution via RunCommand and extensions",
                 "type": "CustomRole",
                 "assignableScopes": [
                   "[resourceGroup().id]"
@@ -977,7 +1055,13 @@
                     "actions": [
                       "Microsoft.Compute/virtualMachines/read",
                       "Microsoft.Compute/virtualMachines/runCommand/action",
+                      "Microsoft.Compute/virtualMachines/runCommands/read",
+                      "Microsoft.Compute/virtualMachines/runCommands/write",
+                      "Microsoft.Compute/virtualMachines/extensions/read",
+                      "Microsoft.Compute/virtualMachines/extensions/write",
                       "Microsoft.HybridCompute/machines/read",
+                      "Microsoft.HybridCompute/machines/extensions/read",
+                      "Microsoft.HybridCompute/machines/extensions/write",
                       "Microsoft.HybridCompute/machines/runcommands/read",
                       "Microsoft.HybridCompute/machines/runcommands/write"
                     ],
